@@ -1,0 +1,852 @@
+import { env } from "../config/env.js";
+import type { Env } from "../config/env.js";
+import { prisma } from "../config/prisma.js";
+import type { Prisma } from "../generated/prisma/client.js";
+import type { CorporateRole } from "../generated/prisma/enums.js";
+import { AppError } from "../utils/app-error.js";
+import {
+  generateOtpCode,
+  hashPassword,
+  hashToken,
+  verifyPassword,
+  verifyTokenHash,
+} from "../utils/crypto.js";
+import { signAuthToken } from "../utils/jwt.js";
+import type {
+  LoginBody,
+  ResetPasswordBody,
+  SignupBody,
+} from "../validators/auth.validator.js";
+import { createDefaultOtpDispatcher } from "./notification.service.js";
+import type { OtpDispatcher } from "./notification.service.js";
+
+export const OTP_TTL_MS = 15 * 60 * 1000;
+export const OTP_MAX_ATTEMPTS = 5;
+export const DEFAULT_OTP_RESEND_COOLDOWN_MS = 60 * 1000;
+
+export interface ActiveOrganizationMembershipDto {
+  memberId: string;
+  organizationId: string;
+  organizationName: string;
+  role: CorporateRole;
+  status: "active";
+  joinedAt: string | null;
+}
+
+export interface SafeUserDto {
+  id: string;
+  email: string;
+  fullName: string;
+  phone: string | null;
+  emailVerified: boolean;
+  emailVerifiedAt: string | null;
+  createdAt: string;
+  memberships: ActiveOrganizationMembershipDto[];
+}
+
+export interface AuthSessionResult {
+  token: string;
+  user: SafeUserDto;
+}
+
+export interface GoogleIdentity {
+  sub: string;
+  email: string;
+  fullName: string;
+  emailVerified: boolean;
+}
+
+export type GoogleIdTokenVerifier = (
+  idToken: string,
+  expectedClientId: string,
+) => Promise<GoogleIdentity>;
+
+export interface AuthServiceOptions {
+  nodeEnv?: Env["NODE_ENV"];
+  jwtSecret?: string;
+  jwtExpiresIn?: string;
+  otpDispatcher?: OtpDispatcher;
+  otpResendCooldownMs?: number;
+  googleClientId?: string;
+  verifyGoogleIdToken?: GoogleIdTokenVerifier;
+}
+
+type DbClient = Prisma.TransactionClient | typeof prisma;
+
+const SAFE_USER_WITH_MEMBERSHIPS_SELECT = {
+  id: true,
+  email: true,
+  fullName: true,
+  phone: true,
+  emailVerifiedAt: true,
+  createdAt: true,
+  memberships: {
+    where: { status: "active" as const },
+    orderBy: { createdAt: "asc" as const },
+    select: {
+      id: true,
+      organizationId: true,
+      role: true,
+      status: true,
+      joinedAt: true,
+      organization: {
+        select: {
+          name: true,
+        },
+      },
+    },
+  },
+} satisfies Prisma.UserSelect;
+
+type SafeUserRecord = Prisma.UserGetPayload<{
+  select: typeof SAFE_USER_WITH_MEMBERSHIPS_SELECT;
+}>;
+
+function mapSafeUserDto(record: SafeUserRecord): SafeUserDto {
+  return {
+    id: record.id,
+    email: record.email,
+    fullName: record.fullName,
+    phone: record.phone,
+    emailVerified: record.emailVerifiedAt !== null,
+    emailVerifiedAt: record.emailVerifiedAt?.toISOString() ?? null,
+    createdAt: record.createdAt.toISOString(),
+    memberships: record.memberships.map((membership) => ({
+      memberId: membership.id,
+      organizationId: membership.organizationId,
+      organizationName: membership.organization.name,
+      role: membership.role,
+      status: "active",
+      joinedAt: membership.joinedAt?.toISOString() ?? null,
+    })),
+  };
+}
+
+async function getSafeUserWithMemberships(
+  userId: string,
+  db: DbClient = prisma,
+): Promise<SafeUserDto | null> {
+  const user = await db.user.findUnique({
+    where: { id: userId },
+    select: SAFE_USER_WITH_MEMBERSHIPS_SELECT,
+  });
+  return user ? mapSafeUserDto(user) : null;
+}
+
+function isPrismaUniqueConstraintError(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    (err as { code?: unknown }).code === "P2002"
+  );
+}
+
+function createInvalidCredentialsError(): AppError {
+  return new AppError({
+    statusCode: 401,
+    code: "INVALID_CREDENTIALS",
+    message: "Invalid email or password",
+  });
+}
+
+function createInvalidOrExpiredCodeError(message: string): AppError {
+  return new AppError({
+    statusCode: 400,
+    code: "INVALID_OR_EXPIRED_CODE",
+    message,
+  });
+}
+
+function createMaxAttemptsError(): AppError {
+  return new AppError({
+    statusCode: 429,
+    code: "OTP_MAX_ATTEMPTS_EXCEEDED",
+    message:
+      "Maximum verification attempts exceeded. Please request a new code.",
+  });
+}
+
+export const defaultGoogleIdTokenVerifier: GoogleIdTokenVerifier = async (
+  idToken,
+  expectedClientId,
+) => {
+  const url = `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`;
+  let response: Response;
+  try {
+    response = await fetch(url);
+  } catch {
+    throw new AppError({
+      statusCode: 401,
+      code: "INVALID_GOOGLE_TOKEN",
+      message: "Unable to verify Google authentication token",
+    });
+  }
+
+  if (!response.ok) {
+    throw new AppError({
+      statusCode: 401,
+      code: "INVALID_GOOGLE_TOKEN",
+      message: "Invalid Google authentication token",
+    });
+  }
+
+  const data = (await response.json()) as Record<string, unknown>;
+  const aud = typeof data.aud === "string" ? data.aud : "";
+  const sub = typeof data.sub === "string" ? data.sub.trim() : "";
+  const email =
+    typeof data.email === "string" ? data.email.trim().toLowerCase() : "";
+  const emailVerified =
+    data.email_verified === true || data.email_verified === "true";
+  const expSeconds =
+    typeof data.exp === "string"
+      ? Number.parseInt(data.exp, 10)
+      : typeof data.exp === "number"
+        ? data.exp
+        : 0;
+  const name =
+    typeof data.name === "string" && data.name.trim().length >= 2
+      ? data.name.trim().slice(0, 120)
+      : (email.split("@")[0] ?? "MASAR User").slice(0, 120);
+
+  if (
+    aud !== expectedClientId ||
+    !sub ||
+    !email ||
+    !emailVerified ||
+    !Number.isFinite(expSeconds) ||
+    expSeconds <= Math.floor(Date.now() / 1000)
+  ) {
+    throw new AppError({
+      statusCode: 401,
+      code: "INVALID_GOOGLE_TOKEN",
+      message: "Invalid Google authentication token",
+    });
+  }
+
+  return {
+    sub,
+    email,
+    fullName: name,
+    emailVerified,
+  };
+};
+
+async function activatePendingInvitations(
+  tx: Prisma.TransactionClient,
+  userId: string,
+  normalizedEmail: string,
+  now: Date,
+): Promise<void> {
+  await tx.organizationMember.updateMany({
+    where: {
+      invitedEmail: normalizedEmail,
+      status: "pending",
+      userId: null,
+    },
+    data: {
+      userId,
+      status: "active",
+      joinedAt: now,
+    },
+  });
+}
+
+export function createAuthService(options: AuthServiceOptions = {}) {
+  const nodeEnv = options.nodeEnv ?? env.NODE_ENV;
+  const jwtSecret = options.jwtSecret ?? env.JWT_SECRET;
+  const jwtExpiresIn = options.jwtExpiresIn ?? env.JWT_EXPIRES_IN;
+  const otpDispatcher =
+    options.otpDispatcher ?? createDefaultOtpDispatcher(nodeEnv);
+  const otpResendCooldownMs =
+    options.otpResendCooldownMs ?? DEFAULT_OTP_RESEND_COOLDOWN_MS;
+  const googleClientId = options.googleClientId ?? env.GOOGLE_CLIENT_ID;
+  const verifyGoogleIdToken =
+    options.verifyGoogleIdToken ?? defaultGoogleIdTokenVerifier;
+
+  async function signup(input: SignupBody): Promise<AuthSessionResult> {
+    const existing = await prisma.user.findUnique({
+      where: { email: input.email },
+      select: { id: true },
+    });
+
+    if (existing) {
+      throw new AppError({
+        statusCode: 409,
+        code: "EMAIL_ALREADY_EXISTS",
+        message: "An account with this email already exists",
+      });
+    }
+
+    const passwordHash = await hashPassword(input.password, nodeEnv);
+    const otpCode = generateOtpCode();
+    const tokenHash = hashToken(otpCode);
+    const expiresAt = new Date(Date.now() + OTP_TTL_MS);
+
+    let createdUser: { id: string; email: string; tokenVersion: number };
+    try {
+      createdUser = await prisma.$transaction(async (tx) => {
+        const user = await tx.user.create({
+          data: {
+            fullName: input.fullName,
+            email: input.email,
+            phone: input.phone ?? null,
+            passwordHash,
+          },
+          select: {
+            id: true,
+            email: true,
+            tokenVersion: true,
+          },
+        });
+
+        await tx.verificationToken.create({
+          data: {
+            userId: user.id,
+            email: user.email,
+            purpose: "email_verification",
+            tokenHash,
+            expiresAt,
+          },
+        });
+
+        return user;
+      });
+    } catch (err) {
+      if (isPrismaUniqueConstraintError(err)) {
+        throw new AppError({
+          statusCode: 409,
+          code: "EMAIL_ALREADY_EXISTS",
+          message: "An account with this email already exists",
+        });
+      }
+      throw err;
+    }
+
+    await otpDispatcher({
+      email: createdUser.email,
+      purpose: "email_verification",
+      code: otpCode,
+      expiresAt,
+    });
+
+    const userDto = await getSafeUserWithMemberships(createdUser.id);
+    if (!userDto) {
+      throw new AppError({
+        statusCode: 500,
+        jsendStatus: "error",
+        code: "USER_LOAD_FAILED",
+        message: "Failed to load created user account",
+      });
+    }
+
+    const token = signAuthToken(
+      { sub: createdUser.id, tokenVersion: createdUser.tokenVersion },
+      { secret: jwtSecret, expiresIn: jwtExpiresIn },
+    );
+
+    return { token, user: userDto };
+  }
+
+  async function login(input: LoginBody): Promise<AuthSessionResult> {
+    const user = await prisma.user.findUnique({
+      where: { email: input.email },
+      select: {
+        id: true,
+        email: true,
+        passwordHash: true,
+        tokenVersion: true,
+      },
+    });
+
+    const passwordValid = await verifyPassword(
+      input.password,
+      user?.passwordHash,
+      nodeEnv,
+    );
+
+    if (!user || !passwordValid) {
+      throw createInvalidCredentialsError();
+    }
+
+    const userDto = await getSafeUserWithMemberships(user.id);
+    if (!userDto) {
+      throw createInvalidCredentialsError();
+    }
+
+    const token = signAuthToken(
+      { sub: user.id, tokenVersion: user.tokenVersion },
+      { secret: jwtSecret, expiresIn: jwtExpiresIn },
+    );
+
+    return { token, user: userDto };
+  }
+
+  async function getMe(userId: string): Promise<{ user: SafeUserDto }> {
+    const userDto = await getSafeUserWithMemberships(userId);
+    if (!userDto) {
+      throw new AppError({
+        statusCode: 401,
+        code: "UNAUTHORIZED",
+        message: "Authentication required",
+      });
+    }
+    return { user: userDto };
+  }
+
+  async function resendEmailVerification(
+    userId: string,
+  ): Promise<{ message: string; expiresAt: string }> {
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        id: true,
+        email: true,
+        emailVerifiedAt: true,
+      },
+    });
+
+    if (!user) {
+      throw new AppError({
+        statusCode: 401,
+        code: "UNAUTHORIZED",
+        message: "Authentication required",
+      });
+    }
+
+    if (user.emailVerifiedAt !== null) {
+      throw new AppError({
+        statusCode: 400,
+        code: "EMAIL_ALREADY_VERIFIED",
+        message: "Email address is already verified",
+      });
+    }
+
+    const now = new Date();
+    if (otpResendCooldownMs > 0) {
+      const latestToken = await prisma.verificationToken.findFirst({
+        where: {
+          userId: user.id,
+          purpose: "email_verification",
+        },
+        orderBy: { createdAt: "desc" },
+        select: { createdAt: true },
+      });
+
+      if (
+        latestToken &&
+        now.getTime() - latestToken.createdAt.getTime() < otpResendCooldownMs
+      ) {
+        throw new AppError({
+          statusCode: 429,
+          code: "OTP_RESEND_COOLDOWN",
+          message: "Please wait before requesting a new verification code",
+        });
+      }
+    }
+
+    const otpCode = generateOtpCode();
+    const tokenHash = hashToken(otpCode);
+    const expiresAt = new Date(now.getTime() + OTP_TTL_MS);
+
+    await prisma.$transaction(async (tx) => {
+      await tx.verificationToken.updateMany({
+        where: {
+          userId: user.id,
+          purpose: "email_verification",
+          consumedAt: null,
+        },
+        data: { consumedAt: now },
+      });
+
+      await tx.verificationToken.create({
+        data: {
+          userId: user.id,
+          email: user.email,
+          purpose: "email_verification",
+          tokenHash,
+          expiresAt,
+        },
+      });
+    });
+
+    await otpDispatcher({
+      email: user.email,
+      purpose: "email_verification",
+      code: otpCode,
+      expiresAt,
+    });
+
+    return {
+      message: "Verification code sent",
+      expiresAt: expiresAt.toISOString(),
+    };
+  }
+
+  async function verifyEmail(
+    userId: string,
+    code: string,
+  ): Promise<{ user: SafeUserDto }> {
+    const now = new Date();
+    const token = await prisma.verificationToken.findFirst({
+      where: {
+        userId,
+        purpose: "email_verification",
+        consumedAt: null,
+        expiresAt: { gt: now },
+      },
+      orderBy: { createdAt: "desc" },
+      select: {
+        id: true,
+        tokenHash: true,
+        attempts: true,
+      },
+    });
+
+    if (!token) {
+      throw createInvalidOrExpiredCodeError(
+        "Verification code is invalid or has expired",
+      );
+    }
+
+    if (token.attempts >= OTP_MAX_ATTEMPTS) {
+      throw createMaxAttemptsError();
+    }
+
+    if (!verifyTokenHash(code, token.tokenHash)) {
+      const updated = await prisma.verificationToken.update({
+        where: { id: token.id },
+        data: { attempts: { increment: 1 } },
+        select: { attempts: true },
+      });
+
+      if (updated.attempts >= OTP_MAX_ATTEMPTS) {
+        throw createMaxAttemptsError();
+      }
+      throw createInvalidOrExpiredCodeError(
+        "Verification code is invalid or has expired",
+      );
+    }
+
+    const userDto = await prisma.$transaction(async (tx) => {
+      const consumed = await tx.verificationToken.updateMany({
+        where: {
+          id: token.id,
+          consumedAt: null,
+          attempts: { lt: OTP_MAX_ATTEMPTS },
+          expiresAt: { gt: now },
+        },
+        data: { consumedAt: now },
+      });
+
+      if (consumed.count !== 1) {
+        throw createInvalidOrExpiredCodeError(
+          "Verification code is invalid or has expired",
+        );
+      }
+
+      await tx.verificationToken.updateMany({
+        where: {
+          userId,
+          purpose: "email_verification",
+          consumedAt: null,
+        },
+        data: { consumedAt: now },
+      });
+
+      const userRecord = await tx.user.findUnique({
+        where: { id: userId },
+        select: { id: true, email: true, emailVerifiedAt: true },
+      });
+
+      if (!userRecord) {
+        throw new AppError({
+          statusCode: 401,
+          code: "UNAUTHORIZED",
+          message: "Authentication required",
+        });
+      }
+
+      if (userRecord.emailVerifiedAt === null) {
+        await tx.user.update({
+          where: { id: userId },
+          data: { emailVerifiedAt: now },
+          select: { id: true },
+        });
+      }
+
+      await activatePendingInvitations(tx, userId, userRecord.email, now);
+
+      const safeUser = await getSafeUserWithMemberships(userId, tx);
+      if (!safeUser) {
+        throw new AppError({
+          statusCode: 401,
+          code: "UNAUTHORIZED",
+          message: "Authentication required",
+        });
+      }
+
+      return safeUser;
+    });
+
+    return { user: userDto };
+  }
+
+  async function forgotPassword(email: string): Promise<{ message: string }> {
+    const genericResponse = {
+      message:
+        "If an account with that email exists, a password reset code has been sent.",
+    };
+
+    const user = await prisma.user.findUnique({
+      where: { email },
+      select: { id: true, email: true },
+    });
+
+    if (!user) {
+      return genericResponse;
+    }
+
+    const now = new Date();
+    const otpCode = generateOtpCode();
+    const tokenHash = hashToken(otpCode);
+    const expiresAt = new Date(now.getTime() + OTP_TTL_MS);
+
+    await prisma.$transaction(async (tx) => {
+      await tx.verificationToken.updateMany({
+        where: {
+          email: user.email,
+          purpose: "password_reset",
+          consumedAt: null,
+        },
+        data: { consumedAt: now },
+      });
+
+      await tx.verificationToken.create({
+        data: {
+          userId: user.id,
+          email: user.email,
+          purpose: "password_reset",
+          tokenHash,
+          expiresAt,
+        },
+      });
+    });
+
+    await otpDispatcher({
+      email: user.email,
+      purpose: "password_reset",
+      code: otpCode,
+      expiresAt,
+    });
+
+    return genericResponse;
+  }
+
+  async function resetPassword(
+    input: ResetPasswordBody,
+  ): Promise<{ message: string }> {
+    const now = new Date();
+    const token = await prisma.verificationToken.findFirst({
+      where: {
+        email: input.email,
+        purpose: "password_reset",
+        consumedAt: null,
+        expiresAt: { gt: now },
+      },
+      orderBy: { createdAt: "desc" },
+      select: {
+        id: true,
+        userId: true,
+        tokenHash: true,
+        attempts: true,
+      },
+    });
+
+    if (!token || !token.userId) {
+      throw createInvalidOrExpiredCodeError(
+        "Reset code is invalid or has expired",
+      );
+    }
+
+    if (token.attempts >= OTP_MAX_ATTEMPTS) {
+      throw createMaxAttemptsError();
+    }
+
+    if (!verifyTokenHash(input.code, token.tokenHash)) {
+      const updated = await prisma.verificationToken.update({
+        where: { id: token.id },
+        data: { attempts: { increment: 1 } },
+        select: { attempts: true },
+      });
+
+      if (updated.attempts >= OTP_MAX_ATTEMPTS) {
+        throw createMaxAttemptsError();
+      }
+      throw createInvalidOrExpiredCodeError(
+        "Reset code is invalid or has expired",
+      );
+    }
+
+    const targetUserId = token.userId;
+    const newPasswordHash = await hashPassword(input.newPassword, nodeEnv);
+
+    await prisma.$transaction(async (tx) => {
+      const consumed = await tx.verificationToken.updateMany({
+        where: {
+          id: token.id,
+          consumedAt: null,
+          attempts: { lt: OTP_MAX_ATTEMPTS },
+          expiresAt: { gt: now },
+        },
+        data: { consumedAt: now },
+      });
+
+      if (consumed.count !== 1) {
+        throw createInvalidOrExpiredCodeError(
+          "Reset code is invalid or has expired",
+        );
+      }
+
+      await tx.verificationToken.updateMany({
+        where: {
+          email: input.email,
+          purpose: "password_reset",
+          consumedAt: null,
+        },
+        data: { consumedAt: now },
+      });
+
+      await tx.user.update({
+        where: { id: targetUserId },
+        data: {
+          passwordHash: newPasswordHash,
+          tokenVersion: { increment: 1 },
+        },
+        select: { id: true },
+      });
+    });
+
+    return {
+      message: "Password has been reset successfully.",
+    };
+  }
+
+  async function googleAuth(idToken: string): Promise<AuthSessionResult> {
+    if (!googleClientId) {
+      throw new AppError({
+        statusCode: 501,
+        jsendStatus: "fail",
+        code: "GOOGLE_AUTH_NOT_CONFIGURED",
+        message: "Google authentication is not configured on this server",
+      });
+    }
+
+    const identity = await verifyGoogleIdToken(idToken, googleClientId);
+    const normalizedEmail = identity.email.trim().toLowerCase();
+    const now = new Date();
+
+    const result = await prisma.$transaction(async (tx) => {
+      const bySub = await tx.user.findUnique({
+        where: { googleSub: identity.sub },
+        select: {
+          id: true,
+          email: true,
+          emailVerifiedAt: true,
+          tokenVersion: true,
+        },
+      });
+
+      let user = bySub;
+
+      if (!user) {
+        const byEmail = await tx.user.findUnique({
+          where: { email: normalizedEmail },
+          select: {
+            id: true,
+            email: true,
+            emailVerifiedAt: true,
+            googleSub: true,
+            tokenVersion: true,
+          },
+        });
+
+        if (byEmail) {
+          if (byEmail.googleSub && byEmail.googleSub !== identity.sub) {
+            throw new AppError({
+              statusCode: 409,
+              code: "GOOGLE_ACCOUNT_CONFLICT",
+              message: "This email is already linked to another Google account",
+            });
+          }
+          user = await tx.user.update({
+            where: { id: byEmail.id },
+            data: {
+              googleSub: identity.sub,
+              emailVerifiedAt: byEmail.emailVerifiedAt ?? now,
+            },
+            select: {
+              id: true,
+              email: true,
+              emailVerifiedAt: true,
+              tokenVersion: true,
+            },
+          });
+        } else {
+          user = await tx.user.create({
+            data: {
+              email: normalizedEmail,
+              fullName: identity.fullName,
+              googleSub: identity.sub,
+              emailVerifiedAt: now,
+              passwordHash: null,
+            },
+            select: {
+              id: true,
+              email: true,
+              emailVerifiedAt: true,
+              tokenVersion: true,
+            },
+          });
+        }
+      }
+
+      await activatePendingInvitations(tx, user.id, user.email, now);
+
+      const userDto = await getSafeUserWithMemberships(user.id, tx);
+      if (!userDto) {
+        throw new AppError({
+          statusCode: 500,
+          jsendStatus: "error",
+          code: "USER_LOAD_FAILED",
+          message: "Failed to load user account",
+        });
+      }
+
+      return {
+        userDto,
+        tokenVersion: user.tokenVersion,
+      };
+    });
+
+    const token = signAuthToken(
+      { sub: result.userDto.id, tokenVersion: result.tokenVersion },
+      { secret: jwtSecret, expiresIn: jwtExpiresIn },
+    );
+
+    return { token, user: result.userDto };
+  }
+
+  return {
+    signup,
+    login,
+    getMe,
+    resendEmailVerification,
+    verifyEmail,
+    forgotPassword,
+    resetPassword,
+    googleAuth,
+  };
+}
+
+export type AuthService = ReturnType<typeof createAuthService>;
