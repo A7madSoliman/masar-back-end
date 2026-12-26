@@ -7,6 +7,7 @@ Delivery is organized into seven focused milestones (`BE-001` through `BE-007`).
 ## BE-001 — Foundation, Tooling & Health Baseline
 
 **Backend Deliverables:**
+
 - Initialize `pnpm`, `package.json`, strict `tsconfig.json`, ESLint, Prettier, Vitest, and Supertest.
 - Scaffold layered `src/` structure (`config`, `routes`, `controllers`, `services`, `middlewares`, `validators`, `utils`).
 - Implement validated environment loader (`src/config/env.ts`) and tracked `.env.example`.
@@ -17,6 +18,7 @@ Delivery is organized into seven focused milestones (`BE-001` through `BE-007`).
 - Add GitHub Actions CI workflow (`format:check`, `lint`, `typecheck`, `test`, `build`).
 
 **Incremental Frontend Integration:**
+
 - Add typed frontend environment config (`.env.example`, backend base URL) and verify connectivity against `GET /health` without altering existing mock screens yet.
 
 ---
@@ -24,6 +26,7 @@ Delivery is organized into seven focused milestones (`BE-001` through `BE-007`).
 ## BE-002 — Single Identity Authentication & Session Security
 
 **Backend Deliverables:**
+
 - Implement `users` and `verification_tokens` workflows: email registration, email OTP verification & resend cooldown, email/password sign-in, Google sign-in token verification path, forgot-password OTP request & reset, and sign-out.
 - Hash passwords and OTP/verification tokens with `bcrypt` / cryptographic hashing; never log or return hashes.
 - Issue JWT in `HttpOnly` cookie (`SameSite=Lax`, `Secure` in production, `Path=/`) carrying `sub` and `tokenVersion`.
@@ -33,6 +36,7 @@ Delivery is organized into seven focused milestones (`BE-001` through `BE-007`).
 - Write Vitest + Supertest tests covering happy paths, invalid credentials, expired/reused OTPs, `token_version` invalidation, and cookie flags.
 
 **Incremental Frontend Integration:**
+
 - Replace simulated auth calls in `/signup`, `/login`, `/forgot-password`, and the inline `/booking` conditional authentication gateway with real REST calls and cookie-based session hydration (preserving guest checkout and draft retention).
 
 ---
@@ -40,6 +44,7 @@ Delivery is organized into seven focused milestones (`BE-001` through `BE-007`).
 ## BE-003 — Fleet Catalog, Availability & Quote Engine
 
 **Backend Deliverables:**
+
 - Seed `vehicle_classes` (`executive-sedan`, `luxury-sedan`, `executive-suv`) and `vehicle_models` deterministically (no physical registration plates exposed).
 - Implement `POST /api/v1/booking/search` (Zod-validated) enforcing:
   - Service modes (`pointToPoint`, `hourly` requiring positive `hours`)
@@ -50,6 +55,7 @@ Delivery is organized into seven focused milestones (`BE-001` through `BE-007`).
 - Write unit and Supertest tests covering all four service/timing combinations, capacity boundaries, and price tamper rejection.
 
 **Incremental Frontend Integration:**
+
 - Connect `/booking` step 2 (vehicle selection) and step 5 (review availability revalidation) to the live search and revalidate endpoints, keeping loading, empty, error, price-change consent, and stale-quote invalidation UX intact.
 
 ---
@@ -57,6 +63,7 @@ Delivery is organized into seven focused milestones (`BE-001` through `BE-007`).
 ## BE-004 — Expiring Holds & Atomic Prepaid Checkout
 
 **Backend Deliverables:**
+
 - Implement `POST /api/v1/booking/holds` atomically validating availability and expected server-computed `quoted_fare_cents`, creating an expiring `booking_holds` row (UTC `TIMESTAMPTZ`).
 - Implement `POST /api/v1/booking/payments` (with simulated/test-mode payment adapter initially) inside `prisma.$transaction`:
   - Require unique `idempotency_key` (safe retries never double-create trips or receipts)
@@ -66,6 +73,7 @@ Delivery is organized into seven focused milestones (`BE-001` through `BE-007`).
 - Write concurrency/idempotency and expired-hold Supertest integration tests.
 
 **Incremental Frontend Integration:**
+
 - Connect `/booking` steps 6 (hold creation, countdown, renewal, payment submission with idempotency key) and 7 (confirmation rendered exclusively from authoritative backend snapshot).
 
 ---
@@ -73,6 +81,7 @@ Delivery is organized into seven focused milestones (`BE-001` through `BE-007`).
 ## BE-005 — Personal Account & Individual Receipts
 
 **Backend Deliverables:**
+
 - Implement authenticated, strictly `userId`-scoped endpoints:
   - `GET /api/v1/account/overview` (KPIs, next upcoming trip, recent bookings)
   - `GET /api/v1/account/bookings` (paginated with max `limit` cap, lifecycle status & search filters)
@@ -82,6 +91,7 @@ Delivery is organized into seven focused milestones (`BE-001` through `BE-007`).
 - Write comprehensive IDOR tests proving User A can never read or modify User B's bookings, receipts, or profile.
 
 **Incremental Frontend Integration:**
+
 - Connect `/account`, `/account/bookings` (including print-ready individual receipt dialog), and `/account/profile` (including greeting sync, read-only verified email badge, and password change flow) to live APIs.
 
 ---
@@ -89,6 +99,7 @@ Delivery is organized into seven focused milestones (`BE-001` through `BE-007`).
 ## BE-006 — Corporate Dashboard, Derived Statements & Member Governance
 
 **Backend Deliverables:**
+
 - Implement tenant-scoped corporate endpoints enforcing active membership and role (`admin` vs `employee`):
   - `GET /api/v1/corporate/overview` (whole organization for `admin`; own requested trips for `employee`)
   - `GET /api/v1/corporate/trips` & `GET /api/v1/corporate/trips/:reference` (paginated, role-first filtering by UTC booking month, lifecycle status, and text search)
@@ -100,6 +111,7 @@ Delivery is organized into seven focused milestones (`BE-001` through `BE-007`).
 - Write strict cross-tenant IDOR, RBAC (`employee` denied financial/roster data), and Last Active Admin race-condition tests.
 
 **Incremental Frontend Integration:**
+
 - Remove the simulated role switcher in production mode and connect `/dashboard`, `/dashboard/trips`, `/dashboard/expenses`, `/dashboard/expenses/[id]`, and `/dashboard/members` to real tenant-scoped APIs while preserving corporate prepaid booking handoff and print views.
 
 ---
@@ -107,11 +119,13 @@ Delivery is organized into seven focused milestones (`BE-001` through `BE-007`).
 ## BE-007 — Public Inquiries, Operational Hardening & Launch Verification
 
 **Backend Deliverables:**
+
 - Implement `POST /api/v1/inquiries` (`topic`: `general` | `corporate`, strict Zod validation matching frontend fields, locale tracking `ar`/`en`/`fr`, stricter rate limit).
 - Audit all endpoints for Mass Assignment, IDOR, response/log redaction, cookie flags, CORS origins, pagination caps, and error handling (`err.stack` suppressed in production).
 - Publish concise OpenAPI/REST contract summary matching live routes and JSend envelopes.
 - Verify full regression suite (`format:check`, `lint`, `typecheck`, `test`, `build`) and production Docker/deployment checklist.
 
 **Incremental Frontend Integration:**
+
 - Wire `/contact` inquiry form (`general` and `corporate` topics) to `POST /api/v1/inquiries` with accessible server validation/rate-limit error handling.
 - Execute end-to-end verification across Arabic (RTL), English, and French (LTR) covering auth, booking, holds, prepaid confirmation, personal account, corporate dashboard, and contact inquiries.

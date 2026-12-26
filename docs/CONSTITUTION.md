@@ -39,7 +39,11 @@ Every API response (including `/health`, validation failures, auth errors, 404s,
   ```
 - **Error (`5xx`)** — Unexpected server or upstream failure:
   ```json
-  { "status": "error", "message": "Internal server error", "code": "INTERNAL_ERROR" }
+  {
+    "status": "error",
+    "message": "Internal server error",
+    "code": "INTERNAL_ERROR"
+  }
   ```
 
 Do not return ad-hoc response shapes or mix plain strings with JSON objects.

@@ -7,9 +7,10 @@ node_modules/
 .env.*
 !.env.example
 
-# Build outputs
+# Build and generated outputs
 dist/
 build/
+src/generated/
 *.tsbuildinfo
 
 # Test and coverage artifacts
