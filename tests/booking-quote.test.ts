@@ -1,0 +1,1096 @@
+import request from "supertest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { createApp } from "../src/app.js";
+import { disconnectPrisma, prisma } from "../src/config/prisma.js";
+import {
+  computeRouteFactorCents,
+  ON_DEMAND_PREMIUM_CENTS,
+} from "../src/services/pricing.service.js";
+
+const FIXED_NOW = new Date("2028-06-15T08:00:00.000Z");
+const SCHEDULED_AT = "2028-06-15T10:00:00.000Z";
+const TEST_EMAIL_DOMAIN = "@be003-test.example";
+const TEST_SLUG_PREFIX = "be003-test-";
+const TEST_TRIP_REF_PREFIX = "MSR-20990101-";
+
+const testApp = createApp({
+  nodeEnv: "test",
+  frontendOrigin: "http://localhost:3000",
+  enableRateLimit: false,
+  booking: {
+    now: () => FIXED_NOW,
+  },
+});
+
+const CANONICAL_CLASSES = [
+  {
+    slug: "executive-sedan",
+    nameEn: "Executive Sedan",
+    nameAr: "سيدان تنفيذية",
+    nameFr: "Berline exécutive",
+    maxPassengers: 3,
+    maxLuggage: 2,
+    baseFareCents: 8500,
+    hourlyRateCents: 4500,
+    currency: "USD",
+    isActive: true,
+    sortOrder: 1,
+  },
+  {
+    slug: "luxury-sedan",
+    nameEn: "Luxury Sedan",
+    nameAr: "سيدان فاخرة",
+    nameFr: "Berline de luxe",
+    maxPassengers: 3,
+    maxLuggage: 3,
+    baseFareCents: 14500,
+    hourlyRateCents: 7500,
+    currency: "USD",
+    isActive: true,
+    sortOrder: 2,
+  },
+  {
+    slug: "executive-suv",
+    nameEn: "Executive SUV",
+    nameAr: "دفع رباعي تنفيذية",
+    nameFr: "SUV exécutif",
+    maxPassengers: 6,
+    maxLuggage: 5,
+    baseFareCents: 16500,
+    hourlyRateCents: 8500,
+    currency: "USD",
+    isActive: true,
+    sortOrder: 3,
+  },
+] as const;
+
+const CANONICAL_MODELS = [
+  {
+    classSlug: "executive-sedan",
+    slug: "mercedes-e-class",
+    displayName: "Mercedes-Benz E-Class",
+    priceDeltaCents: 1500,
+  },
+  {
+    classSlug: "executive-sedan",
+    slug: "bmw-5-series",
+    displayName: "BMW 5 Series",
+    priceDeltaCents: 1000,
+  },
+  {
+    classSlug: "luxury-sedan",
+    slug: "mercedes-s-class",
+    displayName: "Mercedes-Benz S-Class",
+    priceDeltaCents: 2500,
+  },
+  {
+    classSlug: "luxury-sedan",
+    slug: "bmw-7-series",
+    displayName: "BMW 7 Series",
+    priceDeltaCents: 2000,
+  },
+  {
+    classSlug: "executive-suv",
+    slug: "mercedes-v-class",
+    displayName: "Mercedes-Benz V-Class",
+    priceDeltaCents: 2000,
+  },
+  {
+    classSlug: "executive-suv",
+    slug: "cadillac-escalade",
+    displayName: "Cadillac Escalade",
+    priceDeltaCents: 3000,
+  },
+] as const;
+
+const classIdBySlug = new Map<string, string>();
+const modelIdBySlug = new Map<string, string>();
+
+async function ensureCanonicalCatalog(): Promise<void> {
+  for (const item of CANONICAL_CLASSES) {
+    const record = await prisma.vehicleClass.upsert({
+      where: { slug: item.slug },
+      update: item,
+      create: item,
+      select: { id: true, slug: true },
+    });
+    classIdBySlug.set(record.slug, record.id);
+  }
+
+  for (const model of CANONICAL_MODELS) {
+    const vehicleClassId = classIdBySlug.get(model.classSlug);
+    if (!vehicleClassId) {
+      throw new Error(`Missing canonical class ${model.classSlug}`);
+    }
+    const record = await prisma.vehicleModel.upsert({
+      where: { slug: model.slug },
+      update: {
+        vehicleClassId,
+        displayName: model.displayName,
+        priceDeltaCents: model.priceDeltaCents,
+        isAvailable: true,
+      },
+      create: {
+        vehicleClassId,
+        slug: model.slug,
+        displayName: model.displayName,
+        priceDeltaCents: model.priceDeltaCents,
+        isAvailable: true,
+      },
+      select: { id: true, slug: true },
+    });
+    modelIdBySlug.set(record.slug, record.id);
+  }
+}
+
+async function cleanupTestData(): Promise<void> {
+  await prisma.bookingHold.deleteMany({
+    where: {
+      OR: [
+        { contactEmail: { endsWith: TEST_EMAIL_DOMAIN } },
+        { vehicleClass: { slug: { startsWith: TEST_SLUG_PREFIX } } },
+      ],
+    },
+  });
+  await prisma.trip.deleteMany({
+    where: {
+      OR: [
+        { reference: { startsWith: TEST_TRIP_REF_PREFIX } },
+        { contactEmail: { endsWith: TEST_EMAIL_DOMAIN } },
+      ],
+    },
+  });
+  await prisma.vehicleModel.deleteMany({
+    where: { slug: { startsWith: TEST_SLUG_PREFIX } },
+  });
+  await prisma.vehicleClass.deleteMany({
+    where: { slug: { startsWith: TEST_SLUG_PREFIX } },
+  });
+}
+
+async function createTestHold(overrides: {
+  vehicleClassId: string;
+  vehicleModelId?: string | null;
+  service?: "pointToPoint" | "hourly";
+  timing?: "scheduled" | "onDemand";
+  hours?: number | null;
+  scheduledAt: Date;
+  status?: "active" | "consumed" | "expired" | "released";
+  expiresAt: Date;
+}) {
+  return prisma.bookingHold.create({
+    data: {
+      service: overrides.service ?? "pointToPoint",
+      timing: overrides.timing ?? "scheduled",
+      pickupLocation: "Cairo International Airport",
+      dropoffLocation:
+        overrides.service === "hourly" ? null : "Four Seasons Nile Plaza",
+      hours: overrides.hours ?? null,
+      scheduledAt: overrides.scheduledAt,
+      passengersCount: 2,
+      luggageCount: 1,
+      vehicleClassId: overrides.vehicleClassId,
+      vehicleModelId: overrides.vehicleModelId ?? null,
+      pricingKind: "customQuote",
+      quotedFareCents: 12000,
+      currency: "USD",
+      contactName: "BE-003 Test Contact",
+      contactEmail: `hold${TEST_EMAIL_DOMAIN}`,
+      contactPhone: "+201000000001",
+      passengerName: "BE-003 Test Passenger",
+      isAirportPickup: false,
+      status: overrides.status ?? "active",
+      expiresAt: overrides.expiresAt,
+    },
+  });
+}
+
+async function createTestTrip(overrides: {
+  reference: string;
+  vehicleClassSlug: string;
+  vehicleClassNameSnapshot: string;
+  vehicleModelSnapshot?: string | null;
+  service?: "pointToPoint" | "hourly";
+  timing?: "scheduled" | "onDemand";
+  status?: "booked" | "inProgress" | "completed" | "cancelled";
+  hours?: number | null;
+  scheduledAt: Date;
+}) {
+  return prisma.trip.create({
+    data: {
+      reference: overrides.reference,
+      scope: "personal",
+      organizationId: null,
+      service: overrides.service ?? "pointToPoint",
+      timing: overrides.timing ?? "scheduled",
+      status: overrides.status ?? "booked",
+      paymentStatus: "paid",
+      pickupLocation: "Zamalek",
+      dropoffLocation: overrides.service === "hourly" ? null : "New Cairo",
+      hours: overrides.hours ?? null,
+      scheduledAt: overrides.scheduledAt,
+      vehicleClassSlug: overrides.vehicleClassSlug,
+      vehicleClassNameSnapshot: overrides.vehicleClassNameSnapshot,
+      vehicleModelSnapshot: overrides.vehicleModelSnapshot ?? null,
+      pricingKind: "customQuote",
+      fareCents: 15000,
+      currency: "USD",
+      contactName: "BE-003 Test Contact",
+      contactEmail: `trip${TEST_EMAIL_DOMAIN}`,
+      contactPhone: "+201000000002",
+      passengerName: "BE-003 Test Passenger",
+      isAirportPickup: false,
+    },
+  });
+}
+
+beforeAll(async () => {
+  await cleanupTestData();
+  await ensureCanonicalCatalog();
+});
+
+beforeEach(async () => {
+  await cleanupTestData();
+});
+
+afterAll(async () => {
+  await cleanupTestData();
+  await disconnectPrisma();
+});
+
+describe("BE-003 Fleet Catalog, Availability & Quote Engine", () => {
+  describe("POST /api/v1/booking/search", () => {
+    it("returns active classes and models with deterministic server-calculated fares for pointToPoint + scheduled", async () => {
+      const routeFactor = computeRouteFactorCents("Cairo Airport", "Zamalek");
+
+      const res = await request(testApp).post("/api/v1/booking/search").send({
+        service: "pointToPoint",
+        timing: "scheduled",
+        pickupLocation: "Cairo Airport",
+        dropoffLocation: "Zamalek",
+        scheduledAt: SCHEDULED_AT,
+        passengers: 2,
+        luggage: 2,
+      });
+
+      expect(res.status).toBe(200);
+      expect(res.body.status).toBe("success");
+      expect(res.body.data).toMatchObject({
+        resultStatus: "ready",
+        emptyReason: null,
+        pricingKind: "customQuote",
+        packageId: null,
+        currency: "USD",
+        service: "pointToPoint",
+        timing: "scheduled",
+        scheduledAt: SCHEDULED_AT,
+        quoteGeneratedAt: FIXED_NOW.toISOString(),
+      });
+
+      const classes = res.body.data.classes;
+      expect(classes).toHaveLength(3);
+      expect(classes[0]).toMatchObject({
+        slug: "executive-sedan",
+        maxPassengers: 3,
+        maxLuggage: 2,
+        eligibleForCapacity: true,
+        available: true,
+        availableUnits: 2,
+        fareCents: 8500 + routeFactor,
+        currency: "USD",
+        pricingKind: "customQuote",
+        fareBreakdown: {
+          baseCents: 8500,
+          routeFactorCents: routeFactor,
+          packageSupplementCents: 0,
+          onDemandPremiumCents: 0,
+          modelDeltaCents: 0,
+          totalCents: 8500 + routeFactor,
+        },
+      });
+      expect(classes[0].models).toHaveLength(2);
+      expect(classes[0].models[0]).toMatchObject({
+        slug: "bmw-5-series",
+        priceDeltaCents: 1000,
+        fareCents: 8500 + routeFactor + 1000,
+        available: true,
+      });
+      expect(classes[0].models[1]).toMatchObject({
+        slug: "mercedes-e-class",
+        priceDeltaCents: 1500,
+        fareCents: 8500 + routeFactor + 1500,
+        available: true,
+      });
+    });
+
+    it("enforces class-only mode for pointToPoint + onDemand and defaults scheduledAt to server UTC now", async () => {
+      const routeFactor = computeRouteFactorCents("Maadi", "Smart Village");
+
+      const res = await request(testApp).post("/api/v1/booking/search").send({
+        service: "pointToPoint",
+        timing: "onDemand",
+        pickupLocation: "Maadi",
+        dropoffLocation: "Smart Village",
+        passengers: 1,
+        luggage: 0,
+      });
+
+      expect(res.status).toBe(200);
+      expect(res.body.status).toBe("success");
+      expect(res.body.data.timing).toBe("onDemand");
+      expect(res.body.data.scheduledAt).toBe(FIXED_NOW.toISOString());
+
+      const classes = res.body.data.classes;
+      expect(classes).toHaveLength(3);
+      for (const item of classes) {
+        expect(item.models).toEqual([]);
+      }
+      expect(classes[0].fareCents).toBe(
+        8500 + routeFactor + ON_DEMAND_PREMIUM_CENTS,
+      );
+      expect(classes[0].fareBreakdown.onDemandPremiumCents).toBe(
+        ON_DEMAND_PREMIUM_CENTS,
+      );
+    });
+
+    it("scales hourly quotes linearly with hours for scheduled and onDemand bookings", async () => {
+      const res2h = await request(testApp).post("/api/v1/booking/search").send({
+        service: "hourly",
+        timing: "scheduled",
+        pickupLocation: "New Cairo",
+        dropoffLocation: null,
+        hours: 2,
+        scheduledAt: SCHEDULED_AT,
+        passengers: 2,
+        luggage: 1,
+      });
+      const res4h = await request(testApp).post("/api/v1/booking/search").send({
+        service: "hourly",
+        timing: "onDemand",
+        pickupLocation: "New Cairo",
+        hours: 4,
+        passengers: 2,
+        luggage: 1,
+      });
+
+      expect(res2h.status).toBe(200);
+      expect(res4h.status).toBe(200);
+      expect(res2h.body.data.classes[0].fareCents).toBe(4500 * 2);
+      expect(res2h.body.data.classes[0].models[0].fareCents).toBe(
+        4500 * 2 + 1000,
+      );
+      expect(res4h.body.data.classes[0].fareCents).toBe(
+        4500 * 4 + ON_DEMAND_PREMIUM_CENTS,
+      );
+      expect(res4h.body.data.classes[0].models).toEqual([]);
+    });
+
+    it("rejects missing, zero, negative, and non-integer hours on hourly search with 400 JSend fail", async () => {
+      for (const invalidHours of [undefined, null, 0, -2, 1.5]) {
+        const res = await request(testApp).post("/api/v1/booking/search").send({
+          service: "hourly",
+          timing: "scheduled",
+          pickupLocation: "New Cairo",
+          hours: invalidHours,
+          scheduledAt: SCHEDULED_AT,
+          passengers: 2,
+          luggage: 1,
+        });
+        expect(res.status).toBe(400);
+        expect(res.body.status).toBe("fail");
+        expect(res.body.data.code).toBe("VALIDATION_ERROR");
+        expect(res.body.data.fields.hours).toBeDefined();
+      }
+    });
+
+    it("returns exact fixed package fares for pointToPoint and rejects packageId on hourly", async () => {
+      const packageRes = await request(testApp)
+        .post("/api/v1/booking/search")
+        .send({
+          service: "pointToPoint",
+          timing: "scheduled",
+          pickupLocation: "Downtown Cairo",
+          dropoffLocation: "Giza Pyramids",
+          scheduledAt: SCHEDULED_AT,
+          passengers: 2,
+          luggage: 1,
+          packageId: "pyramids",
+        });
+
+      expect(packageRes.status).toBe(200);
+      expect(packageRes.body.data.pricingKind).toBe("fixedPackage");
+      expect(packageRes.body.data.packageId).toBe("pyramids");
+      expect(packageRes.body.data.classes[0].fareCents).toBe(12000);
+      expect(packageRes.body.data.classes[1].fareCents).toBe(17500);
+      expect(packageRes.body.data.classes[2].fareCents).toBe(19000);
+
+      const hourlyPackageRes = await request(testApp)
+        .post("/api/v1/booking/search")
+        .send({
+          service: "hourly",
+          timing: "scheduled",
+          pickupLocation: "Downtown Cairo",
+          hours: 3,
+          scheduledAt: SCHEDULED_AT,
+          passengers: 2,
+          luggage: 1,
+          packageId: "pyramids",
+        });
+
+      expect(hourlyPackageRes.status).toBe(400);
+      expect(hourlyPackageRes.body.status).toBe("fail");
+      expect(hourlyPackageRes.body.data.code).toBe("VALIDATION_ERROR");
+      expect(hourlyPackageRes.body.data.fields.packageId).toBeDefined();
+    });
+
+    it("filters out under-capacity classes and returns empty capacity reason when none fit", async () => {
+      const suvOnlyRes = await request(testApp)
+        .post("/api/v1/booking/search")
+        .send({
+          service: "pointToPoint",
+          timing: "scheduled",
+          pickupLocation: "Cairo Airport",
+          dropoffLocation: "Heliopolis",
+          scheduledAt: SCHEDULED_AT,
+          passengers: 5,
+          luggage: 4,
+        });
+
+      expect(suvOnlyRes.status).toBe(200);
+      expect(suvOnlyRes.body.data.resultStatus).toBe("ready");
+      expect(suvOnlyRes.body.data.classes).toHaveLength(1);
+      expect(suvOnlyRes.body.data.classes[0].slug).toBe("executive-suv");
+
+      const noneRes = await request(testApp)
+        .post("/api/v1/booking/search")
+        .send({
+          service: "pointToPoint",
+          timing: "scheduled",
+          pickupLocation: "Cairo Airport",
+          dropoffLocation: "Heliopolis",
+          scheduledAt: SCHEDULED_AT,
+          passengers: 9,
+          luggage: 2,
+        });
+
+      expect(noneRes.status).toBe(200);
+      expect(noneRes.body.data.resultStatus).toBe("empty");
+      expect(noneRes.body.data.emptyReason).toBe("capacity");
+      expect(noneRes.body.data.classes).toEqual([]);
+    });
+
+    it("excludes inactive vehicle classes and unavailable catalog models from search results", async () => {
+      const inactiveClass = await prisma.vehicleClass.create({
+        data: {
+          slug: `${TEST_SLUG_PREFIX}inactive-class`,
+          nameEn: "Inactive Class",
+          nameAr: "فئة غير نشطة",
+          nameFr: "Catégorie inactive",
+          maxPassengers: 4,
+          maxLuggage: 3,
+          baseFareCents: 10000,
+          hourlyRateCents: 5000,
+          isActive: false,
+          sortOrder: 99,
+        },
+      });
+      const activeClass = await prisma.vehicleClass.create({
+        data: {
+          slug: `${TEST_SLUG_PREFIX}active-class`,
+          nameEn: "Test Active Class",
+          nameAr: "فئة نشطة",
+          nameFr: "Catégorie active",
+          maxPassengers: 10,
+          maxLuggage: 10,
+          baseFareCents: 20000,
+          hourlyRateCents: 9000,
+          isActive: true,
+          sortOrder: 100,
+        },
+      });
+      await prisma.vehicleModel.createMany({
+        data: [
+          {
+            vehicleClassId: activeClass.id,
+            slug: `${TEST_SLUG_PREFIX}available-model`,
+            displayName: "Available Test Van",
+            priceDeltaCents: 1000,
+            isAvailable: true,
+          },
+          {
+            vehicleClassId: activeClass.id,
+            slug: `${TEST_SLUG_PREFIX}unavailable-model`,
+            displayName: "Unavailable Test Van",
+            priceDeltaCents: 500,
+            isAvailable: false,
+          },
+        ],
+      });
+
+      const res = await request(testApp).post("/api/v1/booking/search").send({
+        service: "pointToPoint",
+        timing: "scheduled",
+        pickupLocation: "Cairo Airport",
+        dropoffLocation: "Zamalek",
+        scheduledAt: SCHEDULED_AT,
+        passengers: 2,
+        luggage: 1,
+      });
+
+      expect(res.status).toBe(200);
+      const slugs = res.body.data.classes.map(
+        (item: { slug: string }) => item.slug,
+      );
+      expect(slugs).not.toContain(inactiveClass.slug);
+      const testClass = res.body.data.classes.find(
+        (item: { slug: string }) => item.slug === activeClass.slug,
+      );
+      expect(testClass).toBeDefined();
+      expect(testClass.availableUnits).toBe(1);
+      expect(testClass.models).toHaveLength(1);
+      expect(testClass.models[0].slug).toBe(
+        `${TEST_SLUG_PREFIX}available-model`,
+      );
+    });
+
+    it("detects overlapping active holds and trips while ignoring expired/released/consumed holds and completed/cancelled trips", async () => {
+      const suvId = classIdBySlug.get("executive-suv")!;
+      const vClassId = modelIdBySlug.get("mercedes-v-class")!;
+      const escaladeId = modelIdBySlug.get("cadillac-escalade")!;
+
+      // Non-blocking records overlapping the exact requested window
+      await createTestHold({
+        vehicleClassId: suvId,
+        vehicleModelId: vClassId,
+        scheduledAt: new Date("2028-06-15T10:00:00.000Z"),
+        status: "active",
+        expiresAt: new Date(FIXED_NOW.getTime() - 1000), // expired by clock
+      });
+      await createTestHold({
+        vehicleClassId: suvId,
+        vehicleModelId: vClassId,
+        scheduledAt: new Date("2028-06-15T10:00:00.000Z"),
+        status: "released",
+        expiresAt: new Date(FIXED_NOW.getTime() + 600_000),
+      });
+      await createTestHold({
+        vehicleClassId: suvId,
+        vehicleModelId: escaladeId,
+        scheduledAt: new Date("2028-06-15T10:00:00.000Z"),
+        status: "consumed",
+        expiresAt: new Date(FIXED_NOW.getTime() + 600_000),
+      });
+      await createTestTrip({
+        reference: `${TEST_TRIP_REF_PREFIX}0001`,
+        vehicleClassSlug: "executive-suv",
+        vehicleClassNameSnapshot: "Executive SUV",
+        vehicleModelSnapshot: "Mercedes-Benz V-Class",
+        status: "completed",
+        scheduledAt: new Date("2028-06-15T10:00:00.000Z"),
+      });
+      await createTestTrip({
+        reference: `${TEST_TRIP_REF_PREFIX}0002`,
+        vehicleClassSlug: "executive-suv",
+        vehicleClassNameSnapshot: "Executive SUV",
+        vehicleModelSnapshot: "Cadillac Escalade",
+        status: "cancelled",
+        scheduledAt: new Date("2028-06-15T10:00:00.000Z"),
+      });
+      // Non-overlapping active hold starting right when requested 2h window ends (12:00)
+      await createTestHold({
+        vehicleClassId: suvId,
+        vehicleModelId: vClassId,
+        scheduledAt: new Date("2028-06-15T12:00:00.000Z"),
+        status: "active",
+        expiresAt: new Date(FIXED_NOW.getTime() + 600_000),
+      });
+
+      const baselineRes = await request(testApp)
+        .post("/api/v1/booking/search")
+        .send({
+          service: "pointToPoint",
+          timing: "scheduled",
+          pickupLocation: "Cairo Airport",
+          dropoffLocation: "Zamalek",
+          scheduledAt: SCHEDULED_AT,
+          passengers: 5,
+          luggage: 4,
+        });
+
+      expect(baselineRes.status).toBe(200);
+      expect(baselineRes.body.data.resultStatus).toBe("ready");
+      expect(baselineRes.body.data.classes[0].available).toBe(true);
+      expect(baselineRes.body.data.classes[0].availableUnits).toBe(2);
+
+      // Now add 1 active non-expired overlapping hold on V-Class
+      await createTestHold({
+        vehicleClassId: suvId,
+        vehicleModelId: vClassId,
+        scheduledAt: new Date("2028-06-15T11:00:00.000Z"),
+        status: "active",
+        expiresAt: new Date(FIXED_NOW.getTime() + 600_000),
+      });
+
+      const partialRes = await request(testApp)
+        .post("/api/v1/booking/search")
+        .send({
+          service: "pointToPoint",
+          timing: "scheduled",
+          pickupLocation: "Cairo Airport",
+          dropoffLocation: "Zamalek",
+          scheduledAt: SCHEDULED_AT,
+          passengers: 5,
+          luggage: 4,
+        });
+
+      expect(partialRes.status).toBe(200);
+      expect(partialRes.body.data.resultStatus).toBe("ready");
+      expect(partialRes.body.data.classes[0].available).toBe(true);
+      expect(partialRes.body.data.classes[0].availableUnits).toBe(1);
+      const vClassModel = partialRes.body.data.classes[0].models.find(
+        (m: { slug: string }) => m.slug === "mercedes-v-class",
+      );
+      const escaladeModel = partialRes.body.data.classes[0].models.find(
+        (m: { slug: string }) => m.slug === "cadillac-escalade",
+      );
+      expect(vClassModel.available).toBe(false);
+      expect(escaladeModel.available).toBe(true);
+
+      // Now occupy the remaining unit with an overlapping inProgress hourly trip
+      await createTestTrip({
+        reference: `${TEST_TRIP_REF_PREFIX}0003`,
+        vehicleClassSlug: "executive-suv",
+        vehicleClassNameSnapshot: "Executive SUV",
+        vehicleModelSnapshot: "Cadillac Escalade",
+        service: "hourly",
+        hours: 4,
+        status: "inProgress",
+        scheduledAt: new Date("2028-06-15T07:00:00.000Z"), // covers 07:00..11:00 -> overlaps 10:00..12:00
+      });
+
+      const exhaustedRes = await request(testApp)
+        .post("/api/v1/booking/search")
+        .send({
+          service: "pointToPoint",
+          timing: "scheduled",
+          pickupLocation: "Cairo Airport",
+          dropoffLocation: "Zamalek",
+          scheduledAt: SCHEDULED_AT,
+          passengers: 5,
+          luggage: 4,
+        });
+
+      expect(exhaustedRes.status).toBe(200);
+      expect(exhaustedRes.body.data.resultStatus).toBe("empty");
+      expect(exhaustedRes.body.data.emptyReason).toBe("availability");
+      expect(exhaustedRes.body.data.classes[0].available).toBe(false);
+      expect(exhaustedRes.body.data.classes[0].availableUnits).toBe(0);
+    });
+  });
+
+  describe("POST /api/v1/booking/revalidate", () => {
+    it("revalidates valid class (UUID and slug) and scheduled model selections without creating any hold", async () => {
+      const sedanId = classIdBySlug.get("executive-sedan")!;
+      const eClassId = modelIdBySlug.get("mercedes-e-class")!;
+      const routeFactor = computeRouteFactorCents("Cairo Airport", "Zamalek");
+      const expectedClassFare = 8500 + routeFactor;
+      const expectedModelFare = expectedClassFare + 1500;
+
+      const bySlugRes = await request(testApp)
+        .post("/api/v1/booking/revalidate")
+        .send({
+          service: "pointToPoint",
+          timing: "scheduled",
+          pickupLocation: "Cairo Airport",
+          dropoffLocation: "Zamalek",
+          scheduledAt: SCHEDULED_AT,
+          passengers: 2,
+          luggage: 1,
+          vehicleClassId: "executive-sedan",
+          expectedFareCents: expectedClassFare,
+        });
+
+      expect(bySlugRes.status).toBe(200);
+      expect(bySlugRes.body.status).toBe("success");
+      expect(bySlugRes.body.data).toMatchObject({
+        revalidationStatus: "valid",
+        available: true,
+        priceChanged: false,
+        previousFareCents: expectedClassFare,
+        fareDeltaCents: 0,
+        fareCents: expectedClassFare,
+        currency: "USD",
+        pricingKind: "customQuote",
+        vehicleModel: null,
+      });
+
+      const byUuidWithModelRes = await request(testApp)
+        .post("/api/v1/booking/revalidate")
+        .send({
+          service: "pointToPoint",
+          timing: "scheduled",
+          pickupLocation: "Cairo Airport",
+          dropoffLocation: "Zamalek",
+          scheduledAt: SCHEDULED_AT,
+          passengers: 2,
+          luggage: 1,
+          vehicleClassId: sedanId,
+          vehicleModelId: eClassId,
+          expectedFareCents: expectedModelFare,
+        });
+
+      expect(byUuidWithModelRes.status).toBe(200);
+      expect(byUuidWithModelRes.body.data).toMatchObject({
+        revalidationStatus: "valid",
+        available: true,
+        priceChanged: false,
+        fareCents: expectedModelFare,
+        vehicleModel: {
+          id: eClassId,
+          slug: "mercedes-e-class",
+          displayName: "Mercedes-Benz E-Class",
+          priceDeltaCents: 1500,
+        },
+      });
+
+      const holdsCount = await prisma.bookingHold.count({
+        where: { contactEmail: { endsWith: TEST_EMAIL_DOMAIN } },
+      });
+      expect(holdsCount).toBe(0);
+    });
+
+    it("rejects vehicleModelId when timing is onDemand with 422 MODEL_NOT_ALLOWED_FOR_ON_DEMAND", async () => {
+      const res = await request(testApp)
+        .post("/api/v1/booking/revalidate")
+        .send({
+          service: "pointToPoint",
+          timing: "onDemand",
+          pickupLocation: "Cairo Airport",
+          dropoffLocation: "Zamalek",
+          passengers: 2,
+          luggage: 1,
+          vehicleClassId: "executive-sedan",
+          vehicleModelId: "mercedes-e-class",
+        });
+
+      expect(res.status).toBe(422);
+      expect(res.body.status).toBe("fail");
+      expect(res.body.data.code).toBe("MODEL_NOT_ALLOWED_FOR_ON_DEMAND");
+      expect(res.body.data.fields.vehicleModelId).toBeDefined();
+    });
+
+    it("detects stale or tampered expectedFareCents and always returns the authoritative server fare", async () => {
+      const routeFactor = computeRouteFactorCents("Cairo Airport", "Zamalek");
+      const authoritativeFare = 8500 + routeFactor;
+
+      const tamperedRes = await request(testApp)
+        .post("/api/v1/booking/revalidate")
+        .send({
+          service: "pointToPoint",
+          timing: "scheduled",
+          pickupLocation: "Cairo Airport",
+          dropoffLocation: "Zamalek",
+          scheduledAt: SCHEDULED_AT,
+          passengers: 2,
+          luggage: 1,
+          vehicleClassId: "executive-sedan",
+          expectedFareCents: 1,
+        });
+
+      expect(tamperedRes.status).toBe(200);
+      expect(tamperedRes.body.data).toMatchObject({
+        revalidationStatus: "priceChanged",
+        available: true,
+        priceChanged: true,
+        previousFareCents: 1,
+        fareCents: authoritativeFare,
+        fareDeltaCents: authoritativeFare - 1,
+      });
+
+      const higherStaleRes = await request(testApp)
+        .post("/api/v1/booking/revalidate")
+        .send({
+          service: "pointToPoint",
+          timing: "scheduled",
+          pickupLocation: "Cairo Airport",
+          dropoffLocation: "Zamalek",
+          scheduledAt: SCHEDULED_AT,
+          passengers: 2,
+          luggage: 1,
+          vehicleClassId: "executive-sedan",
+          expectedFareCents: authoritativeFare + 2500,
+        });
+
+      expect(higherStaleRes.status).toBe(200);
+      expect(higherStaleRes.body.data).toMatchObject({
+        revalidationStatus: "priceChanged",
+        priceChanged: true,
+        previousFareCents: authoritativeFare + 2500,
+        fareCents: authoritativeFare,
+        fareDeltaCents: -2500,
+      });
+    });
+
+    it("rejects missing, mismatched, inactive, unavailable, over-capacity, and conflicted selections cleanly", async () => {
+      const inactiveClass = await prisma.vehicleClass.create({
+        data: {
+          slug: `${TEST_SLUG_PREFIX}reval-inactive`,
+          nameEn: "Inactive Reval Class",
+          nameAr: "فئة غير نشطة",
+          nameFr: "Catégorie inactive",
+          maxPassengers: 4,
+          maxLuggage: 3,
+          baseFareCents: 10000,
+          hourlyRateCents: 5000,
+          isActive: false,
+        },
+      });
+      const unavailableModel = await prisma.vehicleModel.create({
+        data: {
+          vehicleClassId: classIdBySlug.get("executive-sedan")!,
+          slug: `${TEST_SLUG_PREFIX}reval-unavail-model`,
+          displayName: "Unavailable Sedan",
+          priceDeltaCents: 500,
+          isAvailable: false,
+        },
+      });
+
+      const basePayload = {
+        service: "pointToPoint" as const,
+        timing: "scheduled" as const,
+        pickupLocation: "Cairo Airport",
+        dropoffLocation: "Zamalek",
+        scheduledAt: SCHEDULED_AT,
+        passengers: 2,
+        luggage: 1,
+      };
+
+      const missingClass = await request(testApp)
+        .post("/api/v1/booking/revalidate")
+        .send({ ...basePayload, vehicleClassId: "does-not-exist" });
+      expect(missingClass.status).toBe(404);
+      expect(missingClass.body.data.code).toBe("VEHICLE_CLASS_NOT_FOUND");
+
+      const inactiveClassRes = await request(testApp)
+        .post("/api/v1/booking/revalidate")
+        .send({ ...basePayload, vehicleClassId: inactiveClass.slug });
+      expect(inactiveClassRes.status).toBe(409);
+      expect(inactiveClassRes.body.data.code).toBe("VEHICLE_CLASS_INACTIVE");
+
+      const missingModel = await request(testApp)
+        .post("/api/v1/booking/revalidate")
+        .send({
+          ...basePayload,
+          vehicleClassId: "executive-sedan",
+          vehicleModelId: "nonexistent-model",
+        });
+      expect(missingModel.status).toBe(404);
+      expect(missingModel.body.data.code).toBe("VEHICLE_MODEL_NOT_FOUND");
+
+      const mismatchModel = await request(testApp)
+        .post("/api/v1/booking/revalidate")
+        .send({
+          ...basePayload,
+          vehicleClassId: "executive-sedan",
+          vehicleModelId: "mercedes-s-class",
+        });
+      expect(mismatchModel.status).toBe(422);
+      expect(mismatchModel.body.data.code).toBe("VEHICLE_MODEL_CLASS_MISMATCH");
+
+      const unavailableModelRes = await request(testApp)
+        .post("/api/v1/booking/revalidate")
+        .send({
+          ...basePayload,
+          vehicleClassId: "executive-sedan",
+          vehicleModelId: unavailableModel.id,
+        });
+      expect(unavailableModelRes.status).toBe(409);
+      expect(unavailableModelRes.body.data.code).toBe(
+        "VEHICLE_MODEL_UNAVAILABLE",
+      );
+
+      const overCapacity = await request(testApp)
+        .post("/api/v1/booking/revalidate")
+        .send({
+          ...basePayload,
+          passengers: 5,
+          luggage: 1,
+          vehicleClassId: "executive-sedan",
+        });
+      expect(overCapacity.status).toBe(422);
+      expect(overCapacity.body.data.code).toBe("CAPACITY_EXCEEDED");
+
+      // Active conflicting hold blocks the specific model
+      await createTestHold({
+        vehicleClassId: classIdBySlug.get("executive-sedan")!,
+        vehicleModelId: modelIdBySlug.get("mercedes-e-class")!,
+        scheduledAt: new Date(SCHEDULED_AT),
+        status: "active",
+        expiresAt: new Date(FIXED_NOW.getTime() + 600_000),
+      });
+
+      const conflictRes = await request(testApp)
+        .post("/api/v1/booking/revalidate")
+        .send({
+          ...basePayload,
+          vehicleClassId: "executive-sedan",
+          vehicleModelId: "mercedes-e-class",
+        });
+      expect(conflictRes.status).toBe(409);
+      expect(conflictRes.body.data.code).toBe("VEHICLE_UNAVAILABLE");
+    });
+  });
+
+  describe("Validation & Mass Assignment hardening", () => {
+    it("returns 400 JSend fail with field errors for invalid payloads", async () => {
+      const invalidCases: Array<{
+        payload: Record<string, unknown>;
+        expectedField: string;
+      }> = [
+        {
+          payload: {
+            service: "pointToPoint",
+            timing: "scheduled",
+            pickupLocation: "Cairo Airport",
+            scheduledAt: SCHEDULED_AT,
+            passengers: 2,
+            luggage: 1,
+          },
+          expectedField: "dropoffLocation",
+        },
+        {
+          payload: {
+            service: "pointToPoint",
+            timing: "scheduled",
+            pickupLocation: "Cairo Airport",
+            dropoffLocation: "Zamalek",
+            hours: 3,
+            scheduledAt: SCHEDULED_AT,
+            passengers: 2,
+            luggage: 1,
+          },
+          expectedField: "hours",
+        },
+        {
+          payload: {
+            service: "pointToPoint",
+            timing: "scheduled",
+            pickupLocation: "Cairo Airport",
+            dropoffLocation: "Zamalek",
+            passengers: 2,
+            luggage: 1,
+          },
+          expectedField: "scheduledAt",
+        },
+        {
+          payload: {
+            service: "pointToPoint",
+            timing: "scheduled",
+            pickupLocation: "Cairo Airport",
+            dropoffLocation: "Zamalek",
+            scheduledAt: "2028-06-15T10:00:00", // missing timezone offset
+            passengers: 2,
+            luggage: 1,
+          },
+          expectedField: "scheduledAt",
+        },
+        {
+          payload: {
+            service: "invalidService",
+            timing: "scheduled",
+            pickupLocation: "Cairo Airport",
+            dropoffLocation: "Zamalek",
+            scheduledAt: SCHEDULED_AT,
+            passengers: 2,
+            luggage: 1,
+          },
+          expectedField: "service",
+        },
+        {
+          payload: {
+            service: "pointToPoint",
+            timing: "scheduled",
+            pickupLocation: "Cairo Airport",
+            dropoffLocation: "Zamalek",
+            scheduledAt: SCHEDULED_AT,
+            passengers: 0,
+            luggage: 1,
+          },
+          expectedField: "passengers",
+        },
+        {
+          payload: {
+            service: "pointToPoint",
+            timing: "scheduled",
+            pickupLocation: "Cairo Airport",
+            dropoffLocation: "Zamalek",
+            scheduledAt: SCHEDULED_AT,
+            passengers: 2,
+            luggage: -1,
+          },
+          expectedField: "luggage",
+        },
+      ];
+
+      for (const testCase of invalidCases) {
+        const res = await request(testApp)
+          .post("/api/v1/booking/search")
+          .send(testCase.payload);
+        expect(res.status).toBe(400);
+        expect(res.body.status).toBe("fail");
+        expect(res.body.data.code).toBe("VALIDATION_ERROR");
+        expect(res.body.data.fields[testCase.expectedField]).toBeDefined();
+      }
+    });
+
+    it("strips unexpected extra fields and ignores client-supplied pricing/currency/status overrides", async () => {
+      const routeFactor = computeRouteFactorCents("Cairo Airport", "Zamalek");
+      const authoritativeFare = 8500 + routeFactor;
+
+      const searchRes = await request(testApp)
+        .post("/api/v1/booking/search")
+        .send({
+          service: "pointToPoint",
+          timing: "scheduled",
+          pickupLocation: "Cairo Airport",
+          dropoffLocation: "Zamalek",
+          scheduledAt: SCHEDULED_AT,
+          passengers: 2,
+          luggage: 1,
+          fareCents: 1,
+          quotedFareCents: 1,
+          currency: "EUR",
+          isAdmin: true,
+          status: "paid",
+        });
+
+      expect(searchRes.status).toBe(200);
+      expect(searchRes.body.data.currency).toBe("USD");
+      expect(searchRes.body.data.classes[0].fareCents).toBe(authoritativeFare);
+      expect(searchRes.body.data.isAdmin).toBeUndefined();
+
+      const revalRes = await request(testApp)
+        .post("/api/v1/booking/revalidate")
+        .send({
+          service: "pointToPoint",
+          timing: "scheduled",
+          pickupLocation: "Cairo Airport",
+          dropoffLocation: "Zamalek",
+          scheduledAt: SCHEDULED_AT,
+          passengers: 2,
+          luggage: 1,
+          vehicleClassId: "executive-sedan",
+          fareCents: 1,
+          quotedFareCents: 1,
+          currency: "EUR",
+          isAdmin: true,
+          status: "paid",
+        });
+
+      expect(revalRes.status).toBe(200);
+      expect(revalRes.body.data.currency).toBe("USD");
+      expect(revalRes.body.data.fareCents).toBe(authoritativeFare);
+      expect(revalRes.body.data.priceChanged).toBe(false);
+    });
+  });
+});

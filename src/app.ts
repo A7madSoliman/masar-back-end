@@ -8,6 +8,7 @@ import { createErrorMiddleware } from "./middlewares/error.middleware.js";
 import { notFoundMiddleware } from "./middlewares/not-found.middleware.js";
 import { createBaselineRateLimiter } from "./middlewares/rate-limit.middleware.js";
 import { createAuthRouter } from "./routes/auth.routes.js";
+import { createBookingRouter } from "./routes/booking.routes.js";
 import { healthRouter } from "./routes/health.routes.js";
 import type { GoogleIdTokenVerifier } from "./services/auth.service.js";
 import type { OtpDispatcher } from "./services/notification.service.js";
@@ -30,6 +31,9 @@ export interface CreateAppOptions {
     otpResendCooldownMs?: number;
     googleClientId?: string;
     verifyGoogleIdToken?: GoogleIdTokenVerifier;
+  };
+  booking?: {
+    now?: () => Date;
   };
   registerExtraRoutes?: (app: Express) => void;
 }
@@ -89,6 +93,12 @@ export function createApp(options: CreateAppOptions = {}): Express {
       otpResendCooldownMs: options.auth?.otpResendCooldownMs,
       googleClientId: options.auth?.googleClientId,
       verifyGoogleIdToken: options.auth?.verifyGoogleIdToken,
+    }),
+  );
+  app.use(
+    "/api/v1/booking",
+    createBookingRouter({
+      now: options.booking?.now,
     }),
   );
 
