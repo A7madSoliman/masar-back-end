@@ -1,5 +1,5 @@
 import { prisma } from "../config/prisma.js";
-import type { Prisma } from "../generated/prisma/client.js";
+import type { Prisma, PrismaClient } from "../generated/prisma/client.js";
 import type {
   BookingService,
   BookingTiming,
@@ -15,15 +15,18 @@ import {
 import {
   calculateVehicleFare,
   DEFAULT_CURRENCY,
+  type CalculatedFare,
   type FareBreakdown,
 } from "./pricing.service.js";
 
+export type BookingDbClient = PrismaClient | Prisma.TransactionClient;
+
 const POINT_TO_POINT_DURATION_MS = 2 * 60 * 60 * 1000;
 const MAX_BOOKING_DURATION_MS = MAX_BOOKING_HOURS * 60 * 60 * 1000;
-const UUID_REGEX =
+export const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-const VEHICLE_MODEL_SELECT = {
+export const VEHICLE_MODEL_SELECT = {
   id: true,
   vehicleClassId: true,
   slug: true,
@@ -32,7 +35,7 @@ const VEHICLE_MODEL_SELECT = {
   isAvailable: true,
 } satisfies Prisma.VehicleModelSelect;
 
-const VEHICLE_CLASS_CATALOG_SELECT = {
+export const VEHICLE_CLASS_CATALOG_SELECT = {
   id: true,
   slug: true,
   nameEn: true,
@@ -51,19 +54,45 @@ const VEHICLE_CLASS_CATALOG_SELECT = {
   },
 } satisfies Prisma.VehicleClassSelect;
 
-type VehicleClassCatalogRow = Prisma.VehicleClassGetPayload<{
+export type VehicleModelRow = Prisma.VehicleModelGetPayload<{
+  select: typeof VEHICLE_MODEL_SELECT;
+}>;
+
+export type VehicleClassCatalogRow = Prisma.VehicleClassGetPayload<{
   select: typeof VEHICLE_CLASS_CATALOG_SELECT;
 }>;
 
-interface TimeWindow {
+export interface TimeWindow {
   startMs: number;
   endMs: number;
 }
 
-interface ClassAvailabilityEvaluation {
+export interface ClassAvailabilityEvaluation {
   classAvailable: boolean;
   availableUnits: number;
   modelAvailability: Map<string, boolean>;
+}
+
+export interface ResolvedVehicleSelectionInput {
+  service: BookingService;
+  timing: BookingTiming;
+  pickupLocation: string;
+  dropoffLocation?: string | null;
+  hours?: number | null;
+  scheduledAt?: string | null;
+  passengers: number;
+  luggage: number;
+  packageId?: PackageId | null;
+  vehicleClassId: string;
+  vehicleModelId?: string | null;
+}
+
+export interface ResolvedVehicleSelection {
+  vehicleClass: VehicleClassCatalogRow;
+  vehicleModel: VehicleModelRow | null;
+  effectiveScheduledAt: Date;
+  availableUnits: number;
+  fare: CalculatedFare;
 }
 
 export interface SearchVehicleModelDto {
@@ -144,7 +173,7 @@ export interface BookingQuoteServiceOptions {
   now?: () => Date;
 }
 
-function computeBookingWindow(
+export function computeBookingWindow(
   scheduledAt: Date,
   service: BookingService,
   hours: number | null | undefined,
@@ -160,11 +189,12 @@ function computeBookingWindow(
   };
 }
 
-function intervalsOverlap(a: TimeWindow, b: TimeWindow): boolean {
+export function intervalsOverlap(a: TimeWindow, b: TimeWindow): boolean {
   return a.startMs < b.endMs && b.startMs < a.endMs;
 }
 
-async function evaluateFleetAvailability(
+export async function evaluateFleetAvailability(
+  db: BookingDbClient,
   classes: readonly VehicleClassCatalogRow[],
   window: TimeWindow,
   now: Date,
@@ -180,7 +210,7 @@ async function evaluateFleetAvailability(
   const queryEnd = new Date(window.endMs);
 
   const [activeHolds, activeTrips] = await Promise.all([
-    prisma.bookingHold.findMany({
+    db.bookingHold.findMany({
       where: {
         status: "active",
         expiresAt: { gt: now },
@@ -196,7 +226,7 @@ async function evaluateFleetAvailability(
         scheduledAt: true,
       },
     }),
-    prisma.trip.findMany({
+    db.trip.findMany({
       where: {
         status: { in: ["booked", "inProgress"] },
         vehicleClassSlug: { in: classSlugs },
@@ -296,6 +326,146 @@ async function evaluateFleetAvailability(
   return result;
 }
 
+export async function resolveAndValidateVehicleSelection(
+  db: BookingDbClient,
+  input: ResolvedVehicleSelectionInput,
+  now: Date,
+): Promise<ResolvedVehicleSelection> {
+  if (input.timing === "onDemand" && input.vehicleModelId != null) {
+    throw new AppError({
+      statusCode: 422,
+      code: "MODEL_NOT_ALLOWED_FOR_ON_DEMAND",
+      message:
+        "Specific vehicle models cannot be selected for on-demand bookings",
+      fields: {
+        vehicleModelId: [
+          "Specific vehicle models are only selectable for scheduled bookings",
+        ],
+      },
+    });
+  }
+
+  const vehicleClass = await db.vehicleClass.findUnique({
+    where: UUID_REGEX.test(input.vehicleClassId)
+      ? { id: input.vehicleClassId }
+      : { slug: input.vehicleClassId },
+    select: VEHICLE_CLASS_CATALOG_SELECT,
+  });
+
+  if (!vehicleClass) {
+    throw new AppError({
+      statusCode: 404,
+      code: "VEHICLE_CLASS_NOT_FOUND",
+      message: "Selected vehicle class was not found",
+    });
+  }
+
+  if (!vehicleClass.isActive) {
+    throw new AppError({
+      statusCode: 409,
+      code: "VEHICLE_CLASS_INACTIVE",
+      message: "Selected vehicle class is currently inactive",
+    });
+  }
+
+  let vehicleModel: VehicleModelRow | null = null;
+
+  if (input.vehicleModelId != null) {
+    vehicleModel = await db.vehicleModel.findUnique({
+      where: UUID_REGEX.test(input.vehicleModelId)
+        ? { id: input.vehicleModelId }
+        : { slug: input.vehicleModelId },
+      select: VEHICLE_MODEL_SELECT,
+    });
+
+    if (!vehicleModel) {
+      throw new AppError({
+        statusCode: 404,
+        code: "VEHICLE_MODEL_NOT_FOUND",
+        message: "Selected vehicle model was not found",
+      });
+    }
+
+    if (vehicleModel.vehicleClassId !== vehicleClass.id) {
+      throw new AppError({
+        statusCode: 422,
+        code: "VEHICLE_MODEL_CLASS_MISMATCH",
+        message:
+          "Selected vehicle model does not belong to the selected vehicle class",
+      });
+    }
+
+    if (!vehicleModel.isAvailable) {
+      throw new AppError({
+        statusCode: 409,
+        code: "VEHICLE_MODEL_UNAVAILABLE",
+        message: "Selected vehicle model is currently unavailable",
+      });
+    }
+  }
+
+  if (
+    vehicleClass.maxPassengers < input.passengers ||
+    vehicleClass.maxLuggage < input.luggage
+  ) {
+    throw new AppError({
+      statusCode: 422,
+      code: "CAPACITY_EXCEEDED",
+      message:
+        "Selected vehicle class cannot accommodate the requested passengers or luggage",
+    });
+  }
+
+  const effectiveScheduledAt = input.scheduledAt
+    ? new Date(input.scheduledAt)
+    : now;
+  const window = computeBookingWindow(
+    effectiveScheduledAt,
+    input.service,
+    input.hours,
+  );
+
+  const availabilityByClassId = await evaluateFleetAvailability(
+    db,
+    [vehicleClass],
+    window,
+    now,
+  );
+  const classAvailability = availabilityByClassId.get(vehicleClass.id)!;
+
+  if (
+    !classAvailability.classAvailable ||
+    (vehicleModel != null &&
+      !classAvailability.modelAvailability.get(vehicleModel.id))
+  ) {
+    throw new AppError({
+      statusCode: 409,
+      code: "VEHICLE_UNAVAILABLE",
+      message:
+        "Selected vehicle is no longer available for the requested schedule",
+    });
+  }
+
+  const fare = calculateVehicleFare({
+    service: input.service,
+    timing: input.timing,
+    pickupLocation: input.pickupLocation,
+    dropoffLocation: input.dropoffLocation,
+    hours: input.hours,
+    packageId: input.packageId,
+    vehicleClass,
+    vehicleModel,
+  });
+
+  return {
+    vehicleClass,
+    vehicleModel,
+    effectiveScheduledAt,
+    availableUnits: classAvailability.availableUnits,
+    fare,
+  };
+}
+
 export function createBookingQuoteService(
   options: BookingQuoteServiceOptions = {},
 ) {
@@ -325,6 +495,7 @@ export function createBookingQuoteService(
     });
 
     const availabilityByClassId = await evaluateFleetAvailability(
+      prisma,
       eligibleClasses,
       window,
       now,
@@ -420,133 +591,13 @@ export function createBookingQuoteService(
     input: BookingRevalidateBody,
   ): Promise<BookingRevalidateResultDto> {
     const now = getNow();
-
-    if (input.timing === "onDemand" && input.vehicleModelId != null) {
-      throw new AppError({
-        statusCode: 422,
-        code: "MODEL_NOT_ALLOWED_FOR_ON_DEMAND",
-        message:
-          "Specific vehicle models cannot be selected for on-demand bookings",
-        fields: {
-          vehicleModelId: [
-            "Specific vehicle models are only selectable for scheduled bookings",
-          ],
-        },
-      });
-    }
-
-    const vehicleClass = await prisma.vehicleClass.findUnique({
-      where: UUID_REGEX.test(input.vehicleClassId)
-        ? { id: input.vehicleClassId }
-        : { slug: input.vehicleClassId },
-      select: VEHICLE_CLASS_CATALOG_SELECT,
-    });
-
-    if (!vehicleClass) {
-      throw new AppError({
-        statusCode: 404,
-        code: "VEHICLE_CLASS_NOT_FOUND",
-        message: "Selected vehicle class was not found",
-      });
-    }
-
-    if (!vehicleClass.isActive) {
-      throw new AppError({
-        statusCode: 409,
-        code: "VEHICLE_CLASS_INACTIVE",
-        message: "Selected vehicle class is currently inactive",
-      });
-    }
-
-    let vehicleModel: Prisma.VehicleModelGetPayload<{
-      select: typeof VEHICLE_MODEL_SELECT;
-    }> | null = null;
-
-    if (input.vehicleModelId != null) {
-      vehicleModel = await prisma.vehicleModel.findUnique({
-        where: UUID_REGEX.test(input.vehicleModelId)
-          ? { id: input.vehicleModelId }
-          : { slug: input.vehicleModelId },
-        select: VEHICLE_MODEL_SELECT,
-      });
-
-      if (!vehicleModel) {
-        throw new AppError({
-          statusCode: 404,
-          code: "VEHICLE_MODEL_NOT_FOUND",
-          message: "Selected vehicle model was not found",
-        });
-      }
-
-      if (vehicleModel.vehicleClassId !== vehicleClass.id) {
-        throw new AppError({
-          statusCode: 422,
-          code: "VEHICLE_MODEL_CLASS_MISMATCH",
-          message:
-            "Selected vehicle model does not belong to the selected vehicle class",
-        });
-      }
-
-      if (!vehicleModel.isAvailable) {
-        throw new AppError({
-          statusCode: 409,
-          code: "VEHICLE_MODEL_UNAVAILABLE",
-          message: "Selected vehicle model is currently unavailable",
-        });
-      }
-    }
-
-    if (
-      vehicleClass.maxPassengers < input.passengers ||
-      vehicleClass.maxLuggage < input.luggage
-    ) {
-      throw new AppError({
-        statusCode: 422,
-        code: "CAPACITY_EXCEEDED",
-        message:
-          "Selected vehicle class cannot accommodate the requested passengers or luggage",
-      });
-    }
-
-    const effectiveScheduledAt = input.scheduledAt
-      ? new Date(input.scheduledAt)
-      : now;
-    const window = computeBookingWindow(
-      effectiveScheduledAt,
-      input.service,
-      input.hours,
-    );
-
-    const availabilityByClassId = await evaluateFleetAvailability(
-      [vehicleClass],
-      window,
-      now,
-    );
-    const classAvailability = availabilityByClassId.get(vehicleClass.id)!;
-
-    if (
-      !classAvailability.classAvailable ||
-      (vehicleModel != null &&
-        !classAvailability.modelAvailability.get(vehicleModel.id))
-    ) {
-      throw new AppError({
-        statusCode: 409,
-        code: "VEHICLE_UNAVAILABLE",
-        message:
-          "Selected vehicle is no longer available for the requested schedule",
-      });
-    }
-
-    const fare = calculateVehicleFare({
-      service: input.service,
-      timing: input.timing,
-      pickupLocation: input.pickupLocation,
-      dropoffLocation: input.dropoffLocation,
-      hours: input.hours,
-      packageId: input.packageId,
+    const {
       vehicleClass,
       vehicleModel,
-    });
+      effectiveScheduledAt,
+      availableUnits,
+      fare,
+    } = await resolveAndValidateVehicleSelection(prisma, input, now);
 
     const priceChanged =
       input.expectedFareCents !== undefined &&
@@ -581,7 +632,7 @@ export function createBookingQuoteService(
         nameFr: vehicleClass.nameFr,
         maxPassengers: vehicleClass.maxPassengers,
         maxLuggage: vehicleClass.maxLuggage,
-        availableUnits: classAvailability.availableUnits,
+        availableUnits,
       },
       vehicleModel: vehicleModel
         ? {
