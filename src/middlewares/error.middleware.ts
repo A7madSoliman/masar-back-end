@@ -19,6 +19,14 @@ function isMalformedJsonError(err: unknown): err is SyntaxError {
   );
 }
 
+function getPrismaErrorCode(err: unknown): string | null {
+  if (typeof err !== "object" || err === null || !("code" in err)) {
+    return null;
+  }
+  const code = (err as { code?: unknown }).code;
+  return typeof code === "string" ? code : null;
+}
+
 export function createErrorMiddleware(
   options: ErrorMiddlewareOptions,
 ): ErrorRequestHandler {
@@ -63,6 +71,27 @@ export function createErrorMiddleware(
         jsendError(err.message, {
           code: err.code,
           ...(!isProduction && err.stack ? { stack: err.stack } : {}),
+        }),
+      );
+      return;
+    }
+
+    const prismaCode = getPrismaErrorCode(err);
+    if (prismaCode === "P2002") {
+      res.status(409).json(
+        jsendFail({
+          code: "CONFLICT",
+          message: "Resource already exists",
+        }),
+      );
+      return;
+    }
+
+    if (prismaCode === "P2025") {
+      res.status(404).json(
+        jsendFail({
+          code: "NOT_FOUND",
+          message: "Requested resource was not found",
         }),
       );
       return;

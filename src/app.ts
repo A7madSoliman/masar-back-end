@@ -1,17 +1,36 @@
 import cookieParser from "cookie-parser";
 import cors from "cors";
-import express, { type Express } from "express";
-import { rateLimit } from "express-rate-limit";
+import express from "express";
+import type { Express } from "express";
 import helmet from "helmet";
 import { env } from "./config/env.js";
 import { createErrorMiddleware } from "./middlewares/error.middleware.js";
 import { notFoundMiddleware } from "./middlewares/not-found.middleware.js";
+import { createBaselineRateLimiter } from "./middlewares/rate-limit.middleware.js";
+import { createAuthRouter } from "./routes/auth.routes.js";
 import { healthRouter } from "./routes/health.routes.js";
+import type { GoogleIdTokenVerifier } from "./services/auth.service.js";
+import type { OtpDispatcher } from "./services/notification.service.js";
 
 export interface CreateAppOptions {
   nodeEnv?: "development" | "test" | "production";
   frontendOrigin?: string;
   enableRateLimit?: boolean;
+  rateLimit?: {
+    windowMs?: number;
+    baselineLimit?: number;
+    authMutationLimit?: number;
+    otpLimit?: number;
+  };
+  auth?: {
+    cookieName?: string;
+    jwtSecret?: string;
+    jwtExpiresIn?: string;
+    otpDispatcher?: OtpDispatcher;
+    otpResendCooldownMs?: number;
+    googleClientId?: string;
+    verifyGoogleIdToken?: GoogleIdTokenVerifier;
+  };
   registerExtraRoutes?: (app: Express) => void;
 }
 
@@ -47,18 +66,31 @@ export function createApp(options: CreateAppOptions = {}): Express {
   app.use(cookieParser());
   app.use(express.json({ limit: "100kb" }));
 
-  if (shouldEnableRateLimit) {
-    app.use(
-      rateLimit({
-        windowMs: 15 * 60 * 1000,
-        limit: 200,
-        standardHeaders: "draft-8",
-        legacyHeaders: false,
-      }),
-    );
-  }
+  app.use(
+    createBaselineRateLimiter(shouldEnableRateLimit, {
+      windowMs: options.rateLimit?.windowMs,
+      limit: options.rateLimit?.baselineLimit,
+    }),
+  );
 
   app.use("/health", healthRouter);
+  app.use(
+    "/api/v1/auth",
+    createAuthRouter({
+      nodeEnv,
+      enableRateLimit: shouldEnableRateLimit,
+      rateLimitWindowMs: options.rateLimit?.windowMs,
+      authMutationLimit: options.rateLimit?.authMutationLimit,
+      otpLimit: options.rateLimit?.otpLimit,
+      cookieName: options.auth?.cookieName,
+      jwtSecret: options.auth?.jwtSecret,
+      jwtExpiresIn: options.auth?.jwtExpiresIn,
+      otpDispatcher: options.auth?.otpDispatcher,
+      otpResendCooldownMs: options.auth?.otpResendCooldownMs,
+      googleClientId: options.auth?.googleClientId,
+      verifyGoogleIdToken: options.auth?.verifyGoogleIdToken,
+    }),
+  );
 
   options.registerExtraRoutes?.(app);
 

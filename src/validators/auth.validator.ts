@@ -1,0 +1,80 @@
+import { z } from "zod";
+
+export const normalizedEmailSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .max(254, "Email address is too long")
+  .pipe(z.email("Please enter a valid email address"));
+
+export const phoneSchema = z
+  .string()
+  .trim()
+  .min(6, "Please enter a valid phone number")
+  .max(32, "Phone number is too long")
+  .refine(
+    (value) =>
+      /^\+?[0-9 ()-]+$/.test(value) &&
+      /^\d{6,15}$/.test(value.replace(/\D/g, "")),
+    "Please enter a valid phone number",
+  );
+
+export const strongPasswordSchema = z
+  .string()
+  .min(8, "Password must be at least 8 characters")
+  .max(72, "Password must be at most 72 characters")
+  .refine(
+    (value) =>
+      value.trim().length >= 8 && /[A-Za-z]/.test(value) && /\d/.test(value),
+    "Password must be at least 8 characters and include letters and numbers",
+  );
+
+export const otpCodeSchema = z
+  .string()
+  .trim()
+  .regex(/^\d{6}$/, "Verification code must be 6 digits");
+
+export const signupBodySchema = z.object({
+  fullName: z
+    .string()
+    .trim()
+    .min(2, "Full name must be at least 2 characters")
+    .max(120, "Full name is too long"),
+  email: normalizedEmailSchema,
+  phone: phoneSchema.optional(),
+  password: strongPasswordSchema,
+});
+
+export const loginBodySchema = z.object({
+  email: normalizedEmailSchema,
+  password: z
+    .string()
+    .min(1, "Password is required")
+    .max(72, "Password is too long"),
+  rememberMe: z.boolean().optional(),
+});
+
+export const verifyEmailBodySchema = z.object({
+  code: otpCodeSchema,
+});
+
+export const forgotPasswordBodySchema = z.object({
+  email: normalizedEmailSchema,
+});
+
+export const resetPasswordBodySchema = z.object({
+  email: normalizedEmailSchema,
+  code: otpCodeSchema,
+  newPassword: strongPasswordSchema,
+});
+
+export const googleAuthBodySchema = z.object({
+  idToken: z.string().trim().min(1, "Google ID token is required"),
+});
+
+export type SignupBody = z.infer<typeof signupBodySchema>;
+export type LoginBody = z.infer<typeof loginBodySchema>;
+export type VerifyEmailBody = z.infer<typeof verifyEmailBodySchema>;
+export type ForgotPasswordBody = z.infer<typeof forgotPasswordBodySchema>;
+export type ResetPasswordBody = z.infer<typeof resetPasswordBodySchema>;
+export type GoogleAuthBody = z.infer<typeof googleAuthBodySchema>;

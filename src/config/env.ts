@@ -35,6 +35,11 @@ const envSchema = z.object({
     .min(32, "JWT_SECRET must be at least 32 characters long"),
   JWT_EXPIRES_IN: z.string().min(1).default("7d"),
   COOKIE_NAME: z.string().min(1).default("masar_session"),
+  GOOGLE_CLIENT_ID: z.preprocess(
+    (value) =>
+      typeof value === "string" && value.trim() === "" ? undefined : value,
+    z.string().trim().min(1).optional(),
+  ),
 });
 
 export type Env = z.infer<typeof envSchema>;
