@@ -45,3 +45,20 @@ Report actual command outputs honestly. Clearly call out any failed, skipped, or
 - Maintain 100% domain parity with `masar-front-end` terminology (`Single Identity`, prepaid-only, integer cents `fare_cents` / USD, `MSR-YYYYMMDD-NNNN`, `RCP-YYYYMM-NNNN`, derived `STM-YYYY-MM`, `booked`/`inProgress`/`completed`/`cancelled` vs `paid`, `admin`/`employee`, `active`/`pending`/`disabled`, Last Active Admin protection, UTC storage with `Africa/Cairo` display).
 - Write documentation, code comments, commit messages, and summaries in English.
 - Summarize every milestone change clearly — explaining architectural decisions, security controls, database transactions, and trade-offs — so the developer can review and learn from every change.
+
+## 6. Structured Handoff Report & Windows Clipboard Rule
+
+At the end of every completed milestone or delivery checkpoint, provide a clear, concise structured Markdown handoff report covering:
+
+- Delivered architecture & **"why"** behind key design and security decisions
+- Atomic commits and Pull Request link (never auto-merged)
+- Verification results across all checks (`format:check`, `lint`, `typecheck`, `build`, `test`) and database migrations/seeds
+- Seeded demo accounts/data summary (when applicable — **never** include real credentials, API keys, or production secrets)
+- Exact next step
+
+On Windows, copy the exact final Markdown report cleanly to the clipboard using UTF-8 encoding via native PowerShell:
+
+```powershell
+Set-Content -LiteralPath $reportFile -Value $report -Encoding UTF8
+Get-Content -LiteralPath $reportFile -Raw -Encoding UTF8 | Set-Clipboard
+```
