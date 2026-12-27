@@ -7,6 +7,7 @@ import { env } from "./config/env.js";
 import { createErrorMiddleware } from "./middlewares/error.middleware.js";
 import { notFoundMiddleware } from "./middlewares/not-found.middleware.js";
 import { createBaselineRateLimiter } from "./middlewares/rate-limit.middleware.js";
+import { createAccountRouter } from "./routes/account.routes.js";
 import { createAuthRouter } from "./routes/auth.routes.js";
 import { createBookingRouter } from "./routes/booking.routes.js";
 import { healthRouter } from "./routes/health.routes.js";
@@ -109,6 +110,19 @@ export function createApp(options: CreateAppOptions = {}): Express {
       paymentGateway: options.booking?.paymentGateway,
       allowPaymentSimulation:
         options.booking?.allowPaymentSimulation ?? !isProduction,
+    }),
+  );
+
+  app.use(
+    "/api/v1/account",
+    createAccountRouter({
+      nodeEnv,
+      enableRateLimit: shouldEnableRateLimit,
+      rateLimitWindowMs: options.rateLimit?.windowMs,
+      authMutationLimit: options.rateLimit?.authMutationLimit,
+      cookieName: options.auth?.cookieName,
+      jwtSecret: options.auth?.jwtSecret,
+      jwtExpiresIn: options.auth?.jwtExpiresIn,
     }),
   );
 
