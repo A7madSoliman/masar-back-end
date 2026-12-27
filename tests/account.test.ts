@@ -1,5 +1,6 @@
+import bcrypt from "bcrypt";
 import request from "supertest";
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app.js";
 import { env } from "../src/config/env.js";
 import { disconnectPrisma, prisma } from "../src/config/prisma.js";
@@ -264,6 +265,8 @@ async function seedPaidTrip(options: SeedTripOptions) {
         currency: "USD",
         paymentStatus: "paid",
         provider: "simulated",
+        providerReference: `sim_${options.reference}`,
+        providerSecret: "sk_test_internal_do_not_leak",
         cardBrand,
         cardLast4,
       },
@@ -667,12 +670,31 @@ describe("BE-005 Personal Account, Bookings & Individual Receipts", () => {
         fullName: "Valid Name",
       });
 
+      const emptyRes = await request(testApp)
+        .patch("/api/v1/account/profile")
+        .set("Cookie", user.cookie)
+        .send({});
+      expect(emptyRes.status).toBe(400);
+      expect(emptyRes.body.data.code).toBe("VALIDATION_ERROR");
+      expect(emptyRes.body.data.message).toBe(
+        "At least one editable profile field (fullName or phone) is required",
+      );
+      expect(emptyRes.body.data.fields._form).toEqual([
+        "At least one editable profile field (fullName or phone) is required",
+      ]);
+
       const disallowedOnlyRes = await request(testApp)
         .patch("/api/v1/account/profile")
         .set("Cookie", user.cookie)
         .send({ email: "ignored@evil.example", role: "admin" });
       expect(disallowedOnlyRes.status).toBe(400);
       expect(disallowedOnlyRes.body.data.code).toBe("VALIDATION_ERROR");
+      expect(disallowedOnlyRes.body.data.message).toBe(
+        "At least one editable profile field (fullName or phone) is required",
+      );
+      expect(disallowedOnlyRes.body.data.fields._form).toEqual([
+        "At least one editable profile field (fullName or phone) is required",
+      ]);
 
       const badValuesRes = await request(testApp)
         .patch("/api/v1/account/profile")
@@ -860,6 +882,24 @@ describe("BE-005 Personal Account, Bookings & Individual Receipts", () => {
         .set("Cookie", staleSessionCookie);
       expect(staleAuthMeRes.status).toBe(401);
 
+      // Revoked cookie is also rejected on mutating account routes.
+      const stalePatchRes = await request(testApp)
+        .patch("/api/v1/account/profile")
+        .set("Cookie", staleSessionCookie)
+        .send({ fullName: "Stale Mutation Attempt" });
+      expect(stalePatchRes.status).toBe(401);
+      expect(stalePatchRes.body.data.code).toBe("UNAUTHORIZED");
+
+      const stalePasswordRes = await request(testApp)
+        .post("/api/v1/account/change-password")
+        .set("Cookie", staleSessionCookie)
+        .send({
+          currentPassword: "NewStrongPassword9!",
+          newPassword: "AnotherStrongPassword9!",
+        });
+      expect(stalePasswordRes.status).toBe(401);
+      expect(stalePasswordRes.body.data.code).toBe("UNAUTHORIZED");
+
       // Old password fails login; new password succeeds.
       const oldLoginRes = await request(testApp)
         .post("/api/v1/auth/login")
@@ -870,6 +910,166 @@ describe("BE-005 Personal Account, Bookings & Individual Receipts", () => {
         .post("/api/v1/auth/login")
         .send({ email: user.email, password: "NewStrongPassword9!" });
       expect(newLoginRes.status).toBe(200);
+    });
+
+    it("prevents concurrent double password change via atomic CAS (1x 200, 1x 409)", async () => {
+      const user = await createTestUser({
+        emailLocal: "pw-cas-race",
+        fullName: "Concurrent Race User",
+      });
+
+      const bcryptTarget = bcrypt as unknown as {
+        hash: (
+          data: string | Buffer,
+          saltOrRounds: string | number,
+        ) => Promise<string>;
+      };
+      const originalHash = bcryptTarget.hash.bind(bcrypt);
+
+      let arrived = 0;
+      let releaseBarrier!: () => void;
+      const barrier = new Promise<void>((resolve) => {
+        releaseBarrier = resolve;
+      });
+      const safetyTimer = setTimeout(() => releaseBarrier(), 5000);
+      safetyTimer.unref();
+
+      const hashSpy = vi
+        .spyOn(bcryptTarget, "hash")
+        .mockImplementation(async (data, saltOrRounds) => {
+          arrived += 1;
+          if (arrived >= 2) {
+            releaseBarrier();
+          }
+          await barrier;
+          return originalHash(data, saltOrRounds);
+        });
+
+      let responses: [request.Response, request.Response];
+      try {
+        responses = await Promise.all([
+          request(testApp)
+            .post("/api/v1/account/change-password")
+            .set("Cookie", user.cookie)
+            .send({
+              currentPassword: DEFAULT_PASSWORD,
+              newPassword: "FirstRacePassword9!",
+            }),
+          request(testApp)
+            .post("/api/v1/account/change-password")
+            .set("Cookie", user.cookie)
+            .send({
+              currentPassword: DEFAULT_PASSWORD,
+              newPassword: "SecondRacePassword9!",
+            }),
+        ]);
+      } finally {
+        clearTimeout(safetyTimer);
+        hashSpy.mockRestore();
+      }
+
+      const statuses = responses.map((r) => r.status).sort((a, b) => a - b);
+      expect(statuses).toEqual([200, 409]);
+
+      const winner = responses.find((r) => r.status === 200);
+      const loser = responses.find((r) => r.status === 409);
+      expect(winner).toBeDefined();
+      expect(loser).toBeDefined();
+      expect(loser?.body.data.code).toBe("PASSWORD_CHANGED_CONCURRENTLY");
+
+      const persisted = await prisma.user.findUniqueOrThrow({
+        where: { id: user.id },
+      });
+      expect(persisted.tokenVersion).toBe(1);
+
+      const winnerCookie = extractAuthCookieValue(winner!);
+      const profileRes = await request(testApp)
+        .get("/api/v1/account/profile")
+        .set("Cookie", winnerCookie);
+      expect(profileRes.status).toBe(200);
+    });
+
+    it("rate limits POST /api/v1/account/change-password before auth with 429", async () => {
+      const limitedApp = createApp({
+        nodeEnv: "test",
+        frontendOrigin: "http://localhost:3000",
+        enableRateLimit: true,
+        rateLimit: {
+          windowMs: 60_000,
+          baselineLimit: 100,
+          authMutationLimit: 2,
+        },
+      });
+      const user = await createTestUser({
+        emailLocal: "pw-ratelimit",
+        fullName: "Rate Limited User",
+      });
+
+      const unauth1 = await request(limitedApp)
+        .post("/api/v1/account/change-password")
+        .send({
+          currentPassword: DEFAULT_PASSWORD,
+          newPassword: "NewStrongPassword9!",
+        });
+      expect(unauth1.status).toBe(401);
+
+      const unauth2 = await request(limitedApp)
+        .post("/api/v1/account/change-password")
+        .send({
+          currentPassword: DEFAULT_PASSWORD,
+          newPassword: "NewStrongPassword9!",
+        });
+      expect(unauth2.status).toBe(401);
+
+      const unauth3 = await request(limitedApp)
+        .post("/api/v1/account/change-password")
+        .send({
+          currentPassword: DEFAULT_PASSWORD,
+          newPassword: "NewStrongPassword9!",
+        });
+      expect(unauth3.status).toBe(429);
+      expect(unauth3.body.status).toBe("fail");
+      expect(unauth3.body.data.code).toBe("RATE_LIMIT_EXCEEDED");
+
+      const auth4 = await request(limitedApp)
+        .post("/api/v1/account/change-password")
+        .set("Cookie", user.cookie)
+        .send({
+          currentPassword: DEFAULT_PASSWORD,
+          newPassword: "NewStrongPassword9!",
+        });
+      expect(auth4.status).toBe(429);
+      expect(auth4.body.data.code).toBe("RATE_LIMIT_EXCEEDED");
+    });
+
+    it("sets the Secure attribute on rotated auth cookie in production mode", async () => {
+      const prodApp = createApp({
+        nodeEnv: "production",
+        frontendOrigin: "http://localhost:3000",
+        enableRateLimit: false,
+      });
+      const user = await createTestUser({
+        emailLocal: "pw-prod-cookie",
+        fullName: "Production Cookie User",
+      });
+
+      const res = await request(prodApp)
+        .post("/api/v1/account/change-password")
+        .set("Cookie", user.cookie)
+        .send({
+          currentPassword: DEFAULT_PASSWORD,
+          newPassword: "ProdStrongPassword9!",
+        });
+
+      expect(res.status).toBe(200);
+      const authSetCookie = getSetCookieHeaders(res).find((c) =>
+        c.startsWith(`${env.COOKIE_NAME}=`),
+      );
+      expect(authSetCookie).toBeDefined();
+      expect(authSetCookie).toContain("Secure");
+      expect(authSetCookie).toContain("HttpOnly");
+      expect(authSetCookie).toContain("SameSite=Lax");
+      expect(authSetCookie).toContain("Path=/");
     });
   });
 
@@ -1058,6 +1258,82 @@ describe("BE-005 Personal Account, Bookings & Individual Receipts", () => {
         .set("Cookie", userA.cookie);
       expect(badParamRes.status).toBe(400);
       expect(badParamRes.body.data.code).toBe("VALIDATION_ERROR");
+
+      const byRefSerialized = JSON.stringify(byRefRes.body);
+      expect(byRefSerialized).not.toContain("providerReference");
+      expect(byRefSerialized).not.toContain("sim_");
+      expect(byRefSerialized).not.toContain("sk_test_internal_do_not_leak");
+      expect(byRefRes.body.data.receipt.snapshot).toMatchObject({
+        tripReference: aBookedSooner.trip.reference,
+        receiptReference: aBookedSooner.receipt.receiptReference,
+        scope: "personal",
+        cardBrand: "visa",
+        cardLast4: "4242",
+      });
+    });
+
+    it("breaks equal bookedAt ties deterministically by reference", async () => {
+      const user = await createTestUser({
+        emailLocal: "tie-break",
+        fullName: "Tie Break User",
+      });
+      const sharedBookedAt = "2028-05-15T10:00:00.000Z";
+
+      await seedPaidTrip({
+        reference: "MSR-20280515-0001",
+        receiptReference: "RCP-202805-1001",
+        idempotencyKey: `${TEST_IDEMPOTENCY_PREFIX}tie-1`,
+        scope: "personal",
+        userId: user.id,
+        status: "booked",
+        pickupLocation: "Heliopolis",
+        dropoffLocation: "Zamalek",
+        scheduledAt: "2028-05-18T10:00:00.000Z",
+        bookedAt: sharedBookedAt,
+        fareCents: 11000,
+        passengerName: user.fullName,
+        contactName: user.fullName,
+        contactEmail: user.email,
+        contactPhone: "+201001110001",
+      });
+
+      await seedPaidTrip({
+        reference: "MSR-20280515-0002",
+        receiptReference: "RCP-202805-1002",
+        idempotencyKey: `${TEST_IDEMPOTENCY_PREFIX}tie-2`,
+        scope: "personal",
+        userId: user.id,
+        status: "booked",
+        pickupLocation: "Maadi",
+        dropoffLocation: "New Cairo",
+        scheduledAt: "2028-05-19T10:00:00.000Z",
+        bookedAt: sharedBookedAt,
+        fareCents: 12000,
+        passengerName: user.fullName,
+        contactName: user.fullName,
+        contactEmail: user.email,
+        contactPhone: "+201001110001",
+      });
+
+      const descRes = await request(testApp)
+        .get("/api/v1/account/bookings?sort=bookedAt_desc")
+        .set("Cookie", user.cookie);
+      expect(descRes.status).toBe(200);
+      expect(
+        descRes.body.data.bookings.map(
+          (b: { reference: string }) => b.reference,
+        ),
+      ).toEqual(["MSR-20280515-0002", "MSR-20280515-0001"]);
+
+      const ascRes = await request(testApp)
+        .get("/api/v1/account/bookings?sort=bookedAt_asc")
+        .set("Cookie", user.cookie);
+      expect(ascRes.status).toBe(200);
+      expect(
+        ascRes.body.data.bookings.map(
+          (b: { reference: string }) => b.reference,
+        ),
+      ).toEqual(["MSR-20280515-0001", "MSR-20280515-0002"]);
     });
   });
 
@@ -1089,6 +1365,17 @@ describe("BE-005 Personal Account, Bookings & Individual Receipts", () => {
       expect(listRes.body.data.receipts[0].payment).not.toHaveProperty(
         "providerReference",
       );
+      expect(listRes.body.data.receipts[0]).not.toHaveProperty("snapshot");
+      expect(listRes.body.data.receipts[0].trip).not.toHaveProperty(
+        "contactEmail",
+      );
+      expect(listRes.body.data.receipts[0].trip).not.toHaveProperty(
+        "contactPhone",
+      );
+      const listSerialized = JSON.stringify(listRes.body);
+      expect(listSerialized).not.toContain("providerReference");
+      expect(listSerialized).not.toContain("sim_");
+      expect(listSerialized).not.toContain("sk_test_internal_do_not_leak");
 
       const byRefRes = await request(testApp)
         .get(
@@ -1100,6 +1387,21 @@ describe("BE-005 Personal Account, Bookings & Individual Receipts", () => {
       expect(byRefRes.body.data.receipt.trip.reference).toBe(
         aBookedSooner.trip.reference,
       );
+      expect(byRefRes.body.data.receipt.snapshot).toMatchObject({
+        tripReference: aBookedSooner.trip.reference,
+        receiptReference: aBookedSooner.receipt.receiptReference,
+        scope: "personal",
+        amountCents: 18000,
+        currency: "USD",
+        paymentStatus: "paid",
+        provider: "simulated",
+        cardBrand: "visa",
+        cardLast4: "4242",
+      });
+      const detailSerialized = JSON.stringify(byRefRes.body);
+      expect(detailSerialized).not.toContain("providerReference");
+      expect(detailSerialized).not.toContain("sim_");
+      expect(detailSerialized).not.toContain("sk_test_internal_do_not_leak");
 
       const byUuidRes = await request(testApp)
         .get(`/api/v1/account/receipts/${aBookedSooner.receipt.id}`)

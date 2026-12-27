@@ -660,10 +660,15 @@ export function createAuthService(options: AuthServiceOptions = {}) {
         userId: true,
         tokenHash: true,
         attempts: true,
+        user: {
+          select: {
+            tokenVersion: true,
+          },
+        },
       },
     });
 
-    if (!token || !token.userId) {
+    if (!token || !token.userId || !token.user) {
       throw createInvalidOrExpiredCodeError(
         "Reset code is invalid or has expired",
       );
@@ -689,6 +694,7 @@ export function createAuthService(options: AuthServiceOptions = {}) {
     }
 
     const targetUserId = token.userId;
+    const expectedTokenVersion = token.user.tokenVersion;
     const newPasswordHash = await hashPassword(input.newPassword, nodeEnv);
 
     await prisma.$transaction(async (tx) => {
@@ -717,14 +723,25 @@ export function createAuthService(options: AuthServiceOptions = {}) {
         data: { consumedAt: now },
       });
 
-      await tx.user.update({
-        where: { id: targetUserId },
+      const updatedUser = await tx.user.updateMany({
+        where: {
+          id: targetUserId,
+          tokenVersion: expectedTokenVersion,
+        },
         data: {
           passwordHash: newPasswordHash,
           tokenVersion: { increment: 1 },
         },
-        select: { id: true },
       });
+
+      if (updatedUser.count !== 1) {
+        throw new AppError({
+          statusCode: 409,
+          code: "PASSWORD_CHANGED_CONCURRENTLY",
+          message:
+            "Password or session state changed concurrently. Please request a new reset code.",
+        });
+      }
     });
 
     return {
