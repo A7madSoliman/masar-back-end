@@ -209,39 +209,38 @@ export async function evaluateFleetAvailability(
   const queryStart = new Date(window.startMs - MAX_BOOKING_DURATION_MS);
   const queryEnd = new Date(window.endMs);
 
-  const [activeHolds, activeTrips] = await Promise.all([
-    db.bookingHold.findMany({
-      where: {
-        status: "active",
-        expiresAt: { gt: now },
-        vehicleClassId: { in: classIds },
-        scheduledAt: { gte: queryStart, lt: queryEnd },
-      },
-      select: {
-        id: true,
-        vehicleClassId: true,
-        vehicleModelId: true,
-        service: true,
-        hours: true,
-        scheduledAt: true,
-      },
-    }),
-    db.trip.findMany({
-      where: {
-        status: { in: ["booked", "inProgress"] },
-        vehicleClassSlug: { in: classSlugs },
-        scheduledAt: { gte: queryStart, lt: queryEnd },
-      },
-      select: {
-        id: true,
-        vehicleClassSlug: true,
-        vehicleModelSnapshot: true,
-        service: true,
-        hours: true,
-        scheduledAt: true,
-      },
-    }),
-  ]);
+  const activeHolds = await db.bookingHold.findMany({
+    where: {
+      status: "active",
+      expiresAt: { gt: now },
+      vehicleClassId: { in: classIds },
+      scheduledAt: { gte: queryStart, lt: queryEnd },
+    },
+    select: {
+      id: true,
+      vehicleClassId: true,
+      vehicleModelId: true,
+      service: true,
+      hours: true,
+      scheduledAt: true,
+    },
+  });
+
+  const activeTrips = await db.trip.findMany({
+    where: {
+      status: { in: ["booked", "inProgress"] },
+      vehicleClassSlug: { in: classSlugs },
+      scheduledAt: { gte: queryStart, lt: queryEnd },
+    },
+    select: {
+      id: true,
+      vehicleClassSlug: true,
+      vehicleModelSnapshot: true,
+      service: true,
+      hours: true,
+      scheduledAt: true,
+    },
+  });
 
   const overlappingHolds = activeHolds.filter((hold) =>
     intervalsOverlap(

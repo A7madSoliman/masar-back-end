@@ -22,6 +22,7 @@ import type { CreateBookingHoldBody } from "../validators/booking.validator.js";
 import {
   resolveAndValidateVehicleSelection,
   UUID_REGEX,
+  type BookingDbClient,
 } from "./booking-quote.service.js";
 import {
   createSimulatedPaymentGateway,
@@ -179,7 +180,7 @@ export interface BookingCheckoutServiceOptions {
   allowPaymentSimulation?: boolean;
 }
 
-const HOLD_WITH_RELATIONS_SELECT = {
+const BOOKING_HOLD_BASE_SELECT = {
   id: true,
   userId: true,
   organizationId: true,
@@ -208,22 +209,35 @@ const HOLD_WITH_RELATIONS_SELECT = {
   expiresAt: true,
   createdAt: true,
   updatedAt: true,
+} satisfies Prisma.BookingHoldSelect;
+
+const HOLD_VEHICLE_CLASS_SELECT = {
+  id: true,
+  slug: true,
+  nameEn: true,
+  nameAr: true,
+  nameFr: true,
+} satisfies Prisma.VehicleClassSelect;
+
+const HOLD_VEHICLE_MODEL_SELECT = {
+  id: true,
+  slug: true,
+  displayName: true,
+  priceDeltaCents: true,
+} satisfies Prisma.VehicleModelSelect;
+
+const HOLD_ORGANIZATION_SELECT = {
+  id: true,
+  name: true,
+} satisfies Prisma.OrganizationSelect;
+
+const HOLD_WITH_RELATIONS_SELECT = {
+  ...BOOKING_HOLD_BASE_SELECT,
   vehicleClass: {
-    select: {
-      id: true,
-      slug: true,
-      nameEn: true,
-      nameAr: true,
-      nameFr: true,
-    },
+    select: HOLD_VEHICLE_CLASS_SELECT,
   },
   vehicleModel: {
-    select: {
-      id: true,
-      slug: true,
-      displayName: true,
-      priceDeltaCents: true,
-    },
+    select: HOLD_VEHICLE_MODEL_SELECT,
   },
 } satisfies Prisma.BookingHoldSelect;
 
@@ -299,26 +313,61 @@ type ReceiptDtoRow = Prisma.ReceiptGetPayload<{
   select: typeof RECEIPT_DTO_SELECT;
 }>;
 
-const EXISTING_PAYMENT_LOOKUP_SELECT = {
-  ...PAYMENT_DTO_SELECT,
+interface ExistingPaymentRow extends PaymentDtoRow {
   bookingHold: {
-    select: {
-      id: true,
-      userId: true,
-      contactEmail: true,
-    },
-  },
-  trip: {
-    select: TRIP_DTO_SELECT,
-  },
-  receipt: {
-    select: RECEIPT_DTO_SELECT,
-  },
-} satisfies Prisma.PaymentSelect;
+    id: string;
+    userId: string | null;
+    contactEmail: string;
+  } | null;
+  trip: TripDtoRow | null;
+  receipt: ReceiptDtoRow | null;
+}
 
-type ExistingPaymentRow = Prisma.PaymentGetPayload<{
-  select: typeof EXISTING_PAYMENT_LOOKUP_SELECT;
-}>;
+async function loadExistingPayment(
+  db: BookingDbClient,
+  idempotencyKey: string,
+): Promise<ExistingPaymentRow | null> {
+  const payment = await db.payment.findUnique({
+    where: { idempotencyKey },
+    select: PAYMENT_DTO_SELECT,
+  });
+
+  if (!payment) {
+    return null;
+  }
+
+  const bookingHold = payment.bookingHoldId
+    ? await db.bookingHold.findUnique({
+        where: { id: payment.bookingHoldId },
+        select: {
+          id: true,
+          userId: true,
+          contactEmail: true,
+        },
+      })
+    : null;
+
+  const trip = payment.tripId
+    ? await db.trip.findUnique({
+        where: { id: payment.tripId },
+        select: TRIP_DTO_SELECT,
+      })
+    : null;
+
+  const receipt = payment.tripId
+    ? await db.receipt.findUnique({
+        where: { tripId: payment.tripId },
+        select: RECEIPT_DTO_SELECT,
+      })
+    : null;
+
+  return {
+    ...payment,
+    bookingHold,
+    trip,
+    receipt,
+  };
+}
 
 function getPrismaErrorCode(err: unknown): string | null {
   if (typeof err !== "object" || err === null || !("code" in err)) {
@@ -764,7 +813,7 @@ export function createBookingCheckoutService(
           ? input.flightNumber.toUpperCase()
           : null;
 
-      return tx.bookingHold.create({
+      const holdRow = await tx.bookingHold.create({
         data: {
           userId: resolvedUserId,
           organizationId: resolvedOrganizationId,
@@ -795,8 +844,29 @@ export function createBookingCheckoutService(
           status: "active",
           expiresAt,
         },
-        select: HOLD_WITH_RELATIONS_SELECT,
+        select: BOOKING_HOLD_BASE_SELECT,
       });
+
+      const hydratedHold: HoldWithRelationsRow = {
+        ...holdRow,
+        vehicleClass: {
+          id: vehicleClass.id,
+          slug: vehicleClass.slug,
+          nameEn: vehicleClass.nameEn,
+          nameAr: vehicleClass.nameAr,
+          nameFr: vehicleClass.nameFr,
+        },
+        vehicleModel: vehicleModel
+          ? {
+              id: vehicleModel.id,
+              slug: vehicleModel.slug,
+              displayName: vehicleModel.displayName,
+              priceDeltaCents: vehicleModel.priceDeltaCents,
+            }
+          : null,
+      };
+
+      return hydratedHold;
     });
 
     const guestHoldToken =
@@ -931,10 +1001,10 @@ export function createBookingCheckoutService(
               SELECT id FROM booking_holds WHERE id = ${input.holdId}::uuid FOR UPDATE
             `;
 
-            const existingPayment = await tx.payment.findUnique({
-              where: { idempotencyKey: input.idempotencyKey },
-              select: EXISTING_PAYMENT_LOOKUP_SELECT,
-            });
+            const existingPayment = await loadExistingPayment(
+              tx,
+              input.idempotencyKey,
+            );
 
             if (existingPayment) {
               return evaluateExistingPayment(
@@ -947,15 +1017,7 @@ export function createBookingCheckoutService(
 
             const hold = await tx.bookingHold.findUnique({
               where: { id: input.holdId },
-              select: {
-                ...HOLD_WITH_RELATIONS_SELECT,
-                organization: {
-                  select: {
-                    id: true,
-                    name: true,
-                  },
-                },
-              },
+              select: BOOKING_HOLD_BASE_SELECT,
             });
 
             if (!hold) {
@@ -996,6 +1058,25 @@ export function createBookingCheckoutService(
               return { outcome: "expired" };
             }
 
+            const vehicleClass = await tx.vehicleClass.findUniqueOrThrow({
+              where: { id: hold.vehicleClassId },
+              select: HOLD_VEHICLE_CLASS_SELECT,
+            });
+
+            const vehicleModel = hold.vehicleModelId
+              ? await tx.vehicleModel.findUnique({
+                  where: { id: hold.vehicleModelId },
+                  select: HOLD_VEHICLE_MODEL_SELECT,
+                })
+              : null;
+
+            const organization = hold.organizationId
+              ? await tx.organization.findUnique({
+                  where: { id: hold.organizationId },
+                  select: HOLD_ORGANIZATION_SELECT,
+                })
+              : null;
+
             let scope: TripScope = "personal";
             let organizationId: string | null = null;
             let requesterMemberId: string | null = null;
@@ -1019,11 +1100,6 @@ export function createBookingCheckoutService(
                 select: {
                   id: true,
                   displayName: true,
-                  user: {
-                    select: {
-                      fullName: true,
-                    },
-                  },
                 },
               });
 
@@ -1041,7 +1117,6 @@ export function createBookingCheckoutService(
               requesterMemberId = activeMembership.id;
               requesterNameSnapshot =
                 activeMembership.displayName ??
-                activeMembership.user?.fullName ??
                 actor.fullName ??
                 hold.contactName;
             }
@@ -1109,7 +1184,7 @@ export function createBookingCheckoutService(
 
             const tripReference = generateTripReference(now);
             const receiptReference = generateReceiptReference(now);
-            const vehicleModelSnapshot = hold.vehicleModel?.displayName ?? null;
+            const vehicleModelSnapshot = vehicleModel?.displayName ?? null;
 
             const trip = await tx.trip.create({
               data: {
@@ -1128,8 +1203,8 @@ export function createBookingCheckoutService(
                 hours: hold.hours,
                 scheduledAt: hold.scheduledAt,
                 bookedAt: now,
-                vehicleClassSlug: hold.vehicleClass.slug,
-                vehicleClassNameSnapshot: hold.vehicleClass.nameEn,
+                vehicleClassSlug: vehicleClass.slug,
+                vehicleClassNameSnapshot: vehicleClass.nameEn,
                 vehicleModelSnapshot,
                 pricingKind: hold.pricingKind,
                 packageId: hold.packageId,
@@ -1166,7 +1241,7 @@ export function createBookingCheckoutService(
               tripReference: trip.reference,
               receiptReference,
               scope: trip.scope,
-              organizationName: hold.organization?.name ?? null,
+              organizationName: organization?.name ?? null,
               requesterName: requesterNameSnapshot,
               passengerName: trip.passengerName,
               contactName: trip.contactName,
@@ -1225,10 +1300,10 @@ export function createBookingCheckoutService(
           throw err;
         }
 
-        const existingPayment = await prisma.payment.findUnique({
-          where: { idempotencyKey: input.idempotencyKey },
-          select: EXISTING_PAYMENT_LOOKUP_SELECT,
-        });
+        const existingPayment = await loadExistingPayment(
+          prisma,
+          input.idempotencyKey,
+        );
 
         if (existingPayment) {
           return finalizeCheckoutOutcome(
