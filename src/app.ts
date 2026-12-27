@@ -12,6 +12,7 @@ import { createBookingRouter } from "./routes/booking.routes.js";
 import { healthRouter } from "./routes/health.routes.js";
 import type { GoogleIdTokenVerifier } from "./services/auth.service.js";
 import type { OtpDispatcher } from "./services/notification.service.js";
+import type { PaymentGateway } from "./services/payment-gateway.service.js";
 
 export interface CreateAppOptions {
   nodeEnv?: "development" | "test" | "production";
@@ -34,6 +35,9 @@ export interface CreateAppOptions {
   };
   booking?: {
     now?: () => Date;
+    holdTtlMs?: number;
+    paymentGateway?: PaymentGateway;
+    allowPaymentSimulation?: boolean;
   };
   registerExtraRoutes?: (app: Express) => void;
 }
@@ -99,6 +103,12 @@ export function createApp(options: CreateAppOptions = {}): Express {
     "/api/v1/booking",
     createBookingRouter({
       now: options.booking?.now,
+      holdTtlMs: options.booking?.holdTtlMs,
+      cookieName: options.auth?.cookieName,
+      jwtSecret: options.auth?.jwtSecret,
+      paymentGateway: options.booking?.paymentGateway,
+      allowPaymentSimulation:
+        options.booking?.allowPaymentSimulation ?? !isProduction,
     }),
   );
 

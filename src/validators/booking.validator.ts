@@ -2,6 +2,12 @@ import { z } from "zod";
 
 export const BOOKING_SERVICES = ["pointToPoint", "hourly"] as const;
 export const BOOKING_TIMINGS = ["scheduled", "onDemand"] as const;
+export const BOOKING_SCOPES = ["personal", "corporate"] as const;
+export const PAYMENT_SIMULATE_OUTCOMES = [
+  "success",
+  "failure",
+  "cancellation",
+] as const;
 export const PACKAGE_IDS = [
   "pyramids",
   "coast",
@@ -16,6 +22,8 @@ export type PackageId = (typeof PACKAGE_IDS)[number];
 export const MAX_BOOKING_HOURS = 72;
 export const MAX_PASSENGERS = 50;
 export const MAX_LUGGAGE = 50;
+export const IDEMPOTENCY_KEY_REGEX = /^[A-Za-z0-9._:-]{8,128}$/;
+export const FLIGHT_NUMBER_REGEX = /^[A-Za-z0-9]{2,3}\s?\d{1,4}[A-Za-z]?$/;
 
 const bookingTripFieldsShape = {
   service: z.enum(BOOKING_SERVICES),
@@ -153,5 +161,134 @@ export const bookingRevalidateBodySchema = z
   })
   .superRefine(validateBookingTripRules);
 
+export const createBookingHoldBodySchema = z
+  .object({
+    ...bookingTripFieldsShape,
+    vehicleClassId: z
+      .string()
+      .trim()
+      .min(1, "Vehicle class is required")
+      .max(64, "Vehicle class identifier is too long"),
+    vehicleModelId: z
+      .string()
+      .trim()
+      .min(1, "Vehicle model identifier cannot be empty")
+      .max(64, "Vehicle model identifier is too long")
+      .nullable()
+      .optional(),
+    expectedFareCents: z
+      .number()
+      .int("Expected fare must be integer cents")
+      .positive("Expected fare must be positive")
+      .optional(),
+    scope: z.enum(BOOKING_SCOPES).default("personal"),
+    organizationId: z
+      .uuid("organizationId must be a valid UUID")
+      .nullable()
+      .optional(),
+    contactName: z
+      .string()
+      .trim()
+      .min(2, "Contact name is required")
+      .max(120, "Contact name is too long"),
+    contactEmail: z
+      .string()
+      .trim()
+      .toLowerCase()
+      .pipe(
+        z
+          .email("Please provide a valid contact email")
+          .max(254, "Contact email is too long"),
+      ),
+    contactPhone: z
+      .string()
+      .trim()
+      .min(6, "Contact phone is required")
+      .max(32, "Contact phone is too long"),
+    passengerName: z
+      .string()
+      .trim()
+      .min(2, "Passenger name must be at least 2 characters")
+      .max(120, "Passenger name is too long")
+      .nullable()
+      .optional(),
+    passengerPhone: z
+      .string()
+      .trim()
+      .min(6, "Passenger phone must be at least 6 characters")
+      .max(32, "Passenger phone is too long")
+      .nullable()
+      .optional(),
+    isAirportPickup: z.boolean().default(false),
+    flightNumber: z
+      .string()
+      .trim()
+      .max(24, "Flight number is too long")
+      .nullable()
+      .optional(),
+  })
+  .superRefine((data, ctx) => {
+    validateBookingTripRules(data, ctx);
+
+    if (data.scope === "corporate" && !data.organizationId) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["organizationId"],
+        message: "organizationId is required for corporate bookings",
+      });
+    }
+
+    if (
+      data.isAirportPickup &&
+      data.flightNumber != null &&
+      data.flightNumber.length > 0 &&
+      !FLIGHT_NUMBER_REGEX.test(data.flightNumber)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["flightNumber"],
+        message: "Flight number format is invalid",
+      });
+    }
+  });
+
+export const bookingHoldIdParamsSchema = z.object({
+  id: z.uuid("Hold ID must be a valid UUID"),
+});
+
+export const bookingCheckoutBodySchema = z.object({
+  holdId: z.uuid("holdId must be a valid UUID"),
+  idempotencyKey: z
+    .string()
+    .trim()
+    .regex(
+      IDEMPOTENCY_KEY_REGEX,
+      "idempotencyKey must be 8-128 characters using letters, digits, '.', '_', ':', or '-'",
+    )
+    .optional(),
+  guestHoldToken: z
+    .string()
+    .trim()
+    .min(16, "Guest hold token is invalid")
+    .max(128, "Guest hold token is invalid")
+    .optional(),
+  paymentMethod: z
+    .object({
+      type: z.literal("card").default("card"),
+      brand: z.enum(["visa", "mastercard", "amex", "card"]).optional(),
+      last4: z
+        .string()
+        .trim()
+        .regex(/^\d{4}$/, "last4 must be exactly 4 digits")
+        .optional(),
+      token: z.string().trim().min(1).max(128).optional(),
+    })
+    .optional(),
+  simulateOutcome: z.enum(PAYMENT_SIMULATE_OUTCOMES).optional(),
+});
+
 export type BookingSearchBody = z.infer<typeof bookingSearchBodySchema>;
 export type BookingRevalidateBody = z.infer<typeof bookingRevalidateBodySchema>;
+export type CreateBookingHoldBody = z.infer<typeof createBookingHoldBodySchema>;
+export type BookingHoldIdParams = z.infer<typeof bookingHoldIdParamsSchema>;
+export type BookingCheckoutBody = z.infer<typeof bookingCheckoutBodySchema>;
