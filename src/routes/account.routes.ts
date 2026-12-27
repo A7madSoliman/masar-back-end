@@ -56,38 +56,42 @@ export function createAccountRouter(
 
   const router = Router();
 
-  router.use(requireAuth);
-
-  router.get("/overview", controller.getOverview);
+  router.get("/overview", requireAuth, controller.getOverview);
   router.get(
     "/bookings",
+    requireAuth,
     validateRequest({ query: listAccountBookingsQuerySchema }),
     controller.listBookings,
   );
   router.get(
     "/bookings/:reference",
+    requireAuth,
     validateRequest({ params: accountBookingParamsSchema }),
     controller.getBookingDetail,
   );
   router.get(
     "/receipts",
+    requireAuth,
     validateRequest({ query: listAccountReceiptsQuerySchema }),
     controller.listReceipts,
   );
   router.get(
     "/receipts/:id",
+    requireAuth,
     validateRequest({ params: accountReceiptParamsSchema }),
     controller.getReceiptDetail,
   );
-  router.get("/profile", controller.getProfile);
+  router.get("/profile", requireAuth, controller.getProfile);
   router.patch(
     "/profile",
+    requireAuth,
     validateRequest({ body: updateProfileBodySchema }),
     controller.updateProfile,
   );
   router.post(
     "/change-password",
     authMutationLimiter,
+    requireAuth,
     validateRequest({ body: changePasswordBodySchema }),
     controller.changePassword,
   );

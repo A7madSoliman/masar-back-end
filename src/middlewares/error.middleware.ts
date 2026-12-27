@@ -35,11 +35,23 @@ export function createErrorMiddleware(
   return (err, _req, res, _next) => {
     if (err instanceof ZodError) {
       const flattened = z.flattenError(err);
+      const hasFieldErrors = Object.keys(flattened.fieldErrors).length > 0;
+      const firstFormError = flattened.formErrors[0];
+      const fields: Record<string, string[] | undefined> = {
+        ...flattened.fieldErrors,
+        ...(flattened.formErrors.length > 0
+          ? { _form: flattened.formErrors }
+          : {}),
+      };
+
       res.status(400).json(
         jsendFail({
           code: "VALIDATION_ERROR",
-          message: "Request validation failed",
-          fields: flattened.fieldErrors,
+          message:
+            !hasFieldErrors && firstFormError
+              ? firstFormError
+              : "Request validation failed",
+          fields,
         }),
       );
       return;
