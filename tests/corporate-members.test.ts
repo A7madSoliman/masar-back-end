@@ -284,6 +284,8 @@ describe("BE-006 Corporate Members Governance, Invites & Concurrency", () => {
     const otherUser = await createUser("other", "Other User", {
       verified: true,
     });
+    const empAUser = await createUser("emp-a", "Employee In A");
+    const disabledAUser = await createUser("disabled-a", "Disabled In A");
 
     await createMember({
       organizationId: orgA.id,
@@ -292,6 +294,22 @@ describe("BE-006 Corporate Members Governance, Invites & Concurrency", () => {
       displayName: adminA.fullName,
       role: "admin",
       status: "active",
+    });
+    const empAMember = await createMember({
+      organizationId: orgA.id,
+      userId: empAUser.id,
+      email: empAUser.email,
+      displayName: empAUser.fullName,
+      role: "employee",
+      status: "active",
+    });
+    const disabledAMember = await createMember({
+      organizationId: orgA.id,
+      userId: disabledAUser.id,
+      email: disabledAUser.email,
+      displayName: disabledAUser.fullName,
+      role: "employee",
+      status: "disabled",
     });
     await createMember({
       organizationId: orgB.id,
@@ -370,12 +388,53 @@ describe("BE-006 Corporate Members Governance, Invites & Concurrency", () => {
     expect(resendTooSoon.status).toBe(429);
     expect(resendTooSoon.body.data.code).toBe("INVITE_RESEND_COOLDOWN");
 
-    // Cross-org IDOR: Admin B cannot resend or cancel Org A's invite (404)
-    const crossResend = await request(testApp)
-      .post(`/api/v1/corporate/members/${memberAId}/resend-invite`)
-      .set("Cookie", adminB.cookie);
-    expect(crossResend.status).toBe(404);
-    expect(crossResend.body.data.code).toBe("MEMBER_NOT_FOUND");
+    // Cross-org IDOR: Admin B cannot mutate any Org A member (404 across all member mutations)
+    const crossMutations = await Promise.all([
+      request(testApp)
+        .post(`/api/v1/corporate/members/${memberAId}/resend-invite`)
+        .set("Cookie", adminB.cookie),
+      request(testApp)
+        .post(`/api/v1/corporate/members/${memberAId}/cancel-invite`)
+        .set("Cookie", adminB.cookie),
+      request(testApp)
+        .patch(`/api/v1/corporate/members/${empAMember.id}/role`)
+        .set("Cookie", adminB.cookie)
+        .send({ role: "admin" }),
+      request(testApp)
+        .post(`/api/v1/corporate/members/${empAMember.id}/disable`)
+        .set("Cookie", adminB.cookie),
+      request(testApp)
+        .post(`/api/v1/corporate/members/${disabledAMember.id}/reactivate`)
+        .set("Cookie", adminB.cookie),
+    ]);
+    for (const res of crossMutations) {
+      expect(res.status).toBe(404);
+      expect(res.body.data.code).toBe("MEMBER_NOT_FOUND");
+    }
+
+    const orgARowsAfterIdor = await prisma.organizationMember.findMany({
+      where: { id: { in: [memberAId, empAMember.id, disabledAMember.id] } },
+      select: { id: true, role: true, status: true, userId: true },
+    });
+    const orgAMap = new Map(orgARowsAfterIdor.map((row) => [row.id, row]));
+    expect(orgAMap.get(memberAId)).toEqual({
+      id: memberAId,
+      role: "employee",
+      status: "pending",
+      userId: null,
+    });
+    expect(orgAMap.get(empAMember.id)).toEqual({
+      id: empAMember.id,
+      role: "employee",
+      status: "active",
+      userId: empAUser.id,
+    });
+    expect(orgAMap.get(disabledAMember.id)).toEqual({
+      id: disabledAMember.id,
+      role: "employee",
+      status: "disabled",
+      userId: disabledAUser.id,
+    });
 
     // Advance clock past cooldown -> Org A resend rotates ONLY Org A's token
     clockNow = new Date(clockNow.getTime() + 65 * 1000);
@@ -446,6 +505,56 @@ describe("BE-006 Corporate Members Governance, Invites & Concurrency", () => {
       .send({ token: tokenOrgB });
     expect(replayB.status).toBe(400);
     expect(replayB.body.data.code).toBe("INVALID_OR_EXPIRED_INVITE");
+  });
+
+  it("rejects expired invite tokens after inviteTtlMs and keeps the member pending", async () => {
+    const org = await prisma.organization.create({
+      data: { name: `${TEST_ORG_PREFIX}Expiry Org` },
+    });
+    const admin = await createUser("exp-admin", "Expiry Admin");
+    const invitee = await createUser("exp-invitee", "Expired Invitee", {
+      verified: true,
+    });
+
+    await createMember({
+      organizationId: org.id,
+      userId: admin.id,
+      email: admin.email,
+      displayName: admin.fullName,
+      role: "admin",
+      status: "active",
+    });
+
+    const inviteRes = await request(testApp)
+      .post("/api/v1/corporate/members/invite")
+      .set("Cookie", admin.cookie)
+      .send({ email: invitee.email, role: "employee" });
+    expect(inviteRes.status).toBe(201);
+    const memberId = inviteRes.body.data.member.id as string;
+    const rawToken = dispatchedInvites.find(
+      (item) => item.memberId === memberId,
+    )?.token;
+    expect(rawToken).toMatch(/^[0-9a-f]{64}$/);
+
+    // Advance clock past the 7-day inviteTtlMs
+    clockNow = new Date(clockNow.getTime() + 7 * 24 * 60 * 60 * 1000 + 1000);
+
+    const expiredRes = await request(testApp)
+      .post("/api/v1/corporate/invitations/accept")
+      .set("Cookie", invitee.cookie)
+      .send({ token: rawToken });
+    expect(expiredRes.status).toBe(400);
+    expect(expiredRes.body.data.code).toBe("INVALID_OR_EXPIRED_INVITE");
+
+    const memberRow = await prisma.organizationMember.findUniqueOrThrow({
+      where: { id: memberId },
+      select: { status: true, userId: true, joinedAt: true },
+    });
+    expect(memberRow).toEqual({
+      status: "pending",
+      userId: null,
+      joinedAt: null,
+    });
   });
 
   it("consumes corporate_invite tokens automatically on verifyEmail and googleAuth activation", async () => {
