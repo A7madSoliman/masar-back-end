@@ -56,22 +56,26 @@ Single Identity account shared across personal bookings/account and corporate wo
 
 One-time hashed tokens for email verification OTPs, password resets, and corporate invitations.
 
-| Column        | Type           | Constraints / Notes                                                                           |
-| ------------- | -------------- | --------------------------------------------------------------------------------------------- |
-| `id`          | `UUID`         | PK                                                                                            |
-| `user_id`     | `UUID`         | `NULL`, FK → `users(id)` (`ON DELETE CASCADE`)                                                |
-| `email`       | `VARCHAR(254)` | `NOT NULL` (normalized lowercase)                                                             |
-| `purpose`     | `VARCHAR(32)`  | `NOT NULL`, `CHECK (purpose IN ('email_verification', 'password_reset', 'corporate_invite'))` |
-| `token_hash`  | `TEXT`         | `NOT NULL` (never store raw OTP/token)                                                        |
-| `attempts`    | `INTEGER`      | `NOT NULL DEFAULT 0`, `CHECK (attempts >= 0)`                                                 |
-| `expires_at`  | `TIMESTAMPTZ`  | `NOT NULL`                                                                                    |
-| `consumed_at` | `TIMESTAMPTZ`  | `NULL`                                                                                        |
-| `created_at`  | `TIMESTAMPTZ`  | `NOT NULL DEFAULT NOW()`                                                                      |
+| Column                   | Type           | Constraints / Notes                                                                                          |
+| ------------------------ | -------------- | ------------------------------------------------------------------------------------------------------------ |
+| `id`                     | `UUID`         | PK                                                                                                           |
+| `user_id`                | `UUID`         | `NULL`, FK → `users(id)` (`ON DELETE CASCADE`)                                                               |
+| `organization_member_id` | `UUID`         | `NULL`, FK → `organization_members(id)` (`ON DELETE CASCADE`) — required when `purpose = 'corporate_invite'` |
+| `email`                  | `VARCHAR(254)` | `NOT NULL` (normalized lowercase)                                                                            |
+| `purpose`                | `VARCHAR(32)`  | `NOT NULL`, `CHECK (purpose IN ('email_verification', 'password_reset', 'corporate_invite'))`                |
+| `token_hash`             | `TEXT`         | `NOT NULL` (never store raw OTP/token)                                                                       |
+| `attempts`               | `INTEGER`      | `NOT NULL DEFAULT 0`, `CHECK (attempts >= 0)`                                                                |
+| `expires_at`             | `TIMESTAMPTZ`  | `NOT NULL`                                                                                                   |
+| `consumed_at`            | `TIMESTAMPTZ`  | `NULL`                                                                                                       |
+| `created_at`             | `TIMESTAMPTZ`  | `NOT NULL DEFAULT NOW()`                                                                                     |
 
-**Indexes:**
+**Constraints & Indexes:**
 
+- `CHECK ((purpose = 'corporate_invite' AND organization_member_id IS NOT NULL) OR (purpose <> 'corporate_invite' AND organization_member_id IS NULL))` — enforces per-member isolation of corporate invite tokens
 - `(email, purpose, expires_at)` — lookup active unexpired tokens
 - `(user_id, purpose)` — invalidate previous tokens per user/purpose
+- `(organization_member_id, purpose)` — per-member invite resend/cancel invalidation and Single Identity consumption
+- `(purpose, token_hash)` — constant-time lookup during authenticated invite token acceptance
 
 ---
 
@@ -112,6 +116,8 @@ Membership link between `organizations` and `users` (Single Identity), supportin
 
 - `UNIQUE (organization_id, invited_email)` — prevents duplicate invites across all statuses (`active`, `pending`, `disabled`)
 - Partial unique index: `UNIQUE (organization_id, user_id) WHERE user_id IS NOT NULL` — one membership record per user per organization
+- `CHECK (invited_email = lower(btrim(invited_email)) AND length(invited_email) > 0)` — enforces normalized lowercase invite emails in PostgreSQL
+- `CHECK (status <> 'pending' OR (user_id IS NULL AND joined_at IS NULL))` — ensures pending invitations remain unlinked until verified Single Identity activation
 - Index: `(organization_id, status, role)` — fast roster filtering and transactional Last Active Admin counting
 - Index: `(user_id, status)` — fast Single Identity membership lookups (`/auth/me`, `/account/profile`, corporate tenant guards)
 - Index: `(invited_email, status)` — fast pending invitation activation during email verification and Google OAuth

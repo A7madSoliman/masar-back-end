@@ -1,3 +1,5 @@
+import type { CorporateRole } from "../generated/prisma/enums.js";
+
 export interface AuthenticatedUser {
   id: string;
   email: string;
@@ -5,6 +7,16 @@ export interface AuthenticatedUser {
   phone: string | null;
   emailVerifiedAt: Date | null;
   createdAt: Date;
+}
+
+export interface CorporateContext {
+  organizationId: string;
+  organizationName: string;
+  memberId: string;
+  role: CorporateRole;
+  displayName: string | null;
+  invitedEmail: string;
+  joinedAt: Date | null;
 }
 
 export interface ValidatedRequestData {
@@ -17,6 +29,7 @@ declare global {
   namespace Express {
     interface Request {
       user?: AuthenticatedUser;
+      corporate?: CorporateContext;
       validated?: ValidatedRequestData;
     }
   }
