@@ -411,6 +411,15 @@ function createPaymentInProgressError(): AppError {
   });
 }
 
+function createPaymentReconciliationPendingError(): AppError {
+  return new AppError({
+    statusCode: 409,
+    code: "PAYMENT_RECONCILIATION_PENDING",
+    message:
+      "Payment was captured after the booking hold expired or was released; reconciliation is pending",
+  });
+}
+
 function createReferenceExhaustedError(): AppError {
   return new AppError({
     statusCode: 503,
@@ -784,6 +793,7 @@ type CheckoutTxOutcome =
   | { outcome: "payment_in_progress" }
   | { outcome: "expired" }
   | { outcome: "released" }
+  | { outcome: "reconciliation_pending"; reason: "expired" | "released" }
   | { outcome: "payment_failed"; failureMessage: string }
   | { outcome: "payment_cancelled"; failureMessage: string };
 
@@ -909,6 +919,8 @@ function finalizeCheckoutOutcome(
         code: "HOLD_RELEASED",
         message: "Booking hold has been released",
       });
+    case "reconciliation_pending":
+      throw createPaymentReconciliationPendingError();
     case "payment_failed":
       throw new AppError({
         statusCode: 402,
@@ -1533,9 +1545,10 @@ export function createBookingCheckoutService(
                 providerReference: chargeResult.providerReference,
               },
             });
-            return hold.status === "released"
-              ? { outcome: "released" }
-              : { outcome: "expired" };
+            return {
+              outcome: "reconciliation_pending",
+              reason: hold.status === "released" ? "released" : "expired",
+            };
           }
 
           let scope: TripScope = "personal";
@@ -1783,7 +1796,7 @@ export function createBookingCheckoutService(
       throw err;
     }
 
-    if (txOutcome.outcome === "expired" || txOutcome.outcome === "released") {
+    if (txOutcome.outcome === "reconciliation_pending") {
       logPaymentReconciliationRequired({
         paymentId: stage1.pendingPaymentId,
         holdId: input.holdId,
@@ -1792,7 +1805,7 @@ export function createBookingCheckoutService(
         amountCents: stage1.amountCents,
         currency: stage1.currency,
         reason:
-          txOutcome.outcome === "released"
+          txOutcome.reason === "released"
             ? "hold_released_during_capture"
             : "hold_expired_during_capture",
         metadataPersisted: true,
