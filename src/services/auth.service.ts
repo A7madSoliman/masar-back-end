@@ -6,10 +6,10 @@ import type { CorporateRole } from "../generated/prisma/enums.js";
 import { AppError } from "../utils/app-error.js";
 import {
   generateOtpCode,
+  hashOtpCode,
   hashPassword,
-  hashToken,
+  verifyOtpCodeHash,
   verifyPassword,
-  verifyTokenHash,
 } from "../utils/crypto.js";
 import { signAuthToken } from "../utils/jwt.js";
 import type {
@@ -23,6 +23,11 @@ import type { OtpDispatcher } from "./notification.service.js";
 export const OTP_TTL_MS = 15 * 60 * 1000;
 export const OTP_MAX_ATTEMPTS = 5;
 export const DEFAULT_OTP_RESEND_COOLDOWN_MS = 60 * 1000;
+const GOOGLE_TOKENINFO_TIMEOUT_MS = 5_000;
+const VALID_GOOGLE_ISSUERS = new Set([
+  "https://accounts.google.com",
+  "accounts.google.com",
+]);
 
 export interface ActiveOrganizationMembershipDto {
   memberId: string;
@@ -65,6 +70,7 @@ export interface AuthServiceOptions {
   nodeEnv?: Env["NODE_ENV"];
   jwtSecret?: string;
   jwtExpiresIn?: string;
+  otpPepper?: string;
   otpDispatcher?: OtpDispatcher;
   otpResendCooldownMs?: number;
   googleClientId?: string;
@@ -174,7 +180,9 @@ export const defaultGoogleIdTokenVerifier: GoogleIdTokenVerifier = async (
   const url = `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`;
   let response: Response;
   try {
-    response = await fetch(url);
+    response = await fetch(url, {
+      signal: AbortSignal.timeout(GOOGLE_TOKENINFO_TIMEOUT_MS),
+    });
   } catch {
     throw new AppError({
       statusCode: 401,
@@ -192,6 +200,7 @@ export const defaultGoogleIdTokenVerifier: GoogleIdTokenVerifier = async (
   }
 
   const data = (await response.json()) as Record<string, unknown>;
+  const iss = typeof data.iss === "string" ? data.iss.trim() : "";
   const aud = typeof data.aud === "string" ? data.aud : "";
   const sub = typeof data.sub === "string" ? data.sub.trim() : "";
   const email =
@@ -210,6 +219,7 @@ export const defaultGoogleIdTokenVerifier: GoogleIdTokenVerifier = async (
       : (email.split("@")[0] ?? "MASAR User").slice(0, 120);
 
   if (
+    !VALID_GOOGLE_ISSUERS.has(iss) ||
     aud !== expectedClientId ||
     !sub ||
     !email ||
@@ -256,6 +266,7 @@ export function createAuthService(options: AuthServiceOptions = {}) {
   const nodeEnv = options.nodeEnv ?? env.NODE_ENV;
   const jwtSecret = options.jwtSecret ?? env.JWT_SECRET;
   const jwtExpiresIn = options.jwtExpiresIn ?? env.JWT_EXPIRES_IN;
+  const otpPepper = options.otpPepper ?? env.OTP_PEPPER;
   const otpDispatcher =
     options.otpDispatcher ?? createDefaultOtpDispatcher(nodeEnv);
   const otpResendCooldownMs =
@@ -265,6 +276,8 @@ export function createAuthService(options: AuthServiceOptions = {}) {
     options.verifyGoogleIdToken ?? defaultGoogleIdTokenVerifier;
 
   async function signup(input: SignupBody): Promise<AuthSessionResult> {
+    // Documented product UX tradeoff: returning 409 EMAIL_ALREADY_EXISTS is retained
+    // for FE-INT-01 signup guidance and mitigated by IP + per-email rate limiting.
     const existing = await prisma.user.findUnique({
       where: { email: input.email },
       select: { id: true },
@@ -280,7 +293,12 @@ export function createAuthService(options: AuthServiceOptions = {}) {
 
     const passwordHash = await hashPassword(input.password, nodeEnv);
     const otpCode = generateOtpCode();
-    const tokenHash = hashToken(otpCode);
+    const tokenHash = hashOtpCode({
+      purpose: "email_verification",
+      email: input.email,
+      code: otpCode,
+      pepper: otpPepper,
+    });
     const expiresAt = new Date(Date.now() + OTP_TTL_MS);
 
     let createdUser: { id: string; email: string; tokenVersion: number };
@@ -382,6 +400,13 @@ export function createAuthService(options: AuthServiceOptions = {}) {
     return { token, user: userDto };
   }
 
+  async function logout(userId: string): Promise<void> {
+    await prisma.user.updateMany({
+      where: { id: userId },
+      data: { tokenVersion: { increment: 1 } },
+    });
+  }
+
   async function getMe(userId: string): Promise<{ user: SafeUserDto }> {
     const userDto = await getSafeUserWithMemberships(userId);
     if (!userDto) {
@@ -397,59 +422,60 @@ export function createAuthService(options: AuthServiceOptions = {}) {
   async function resendEmailVerification(
     userId: string,
   ): Promise<{ message: string; expiresAt: string }> {
-    const user = await prisma.user.findUnique({
-      where: { id: userId },
-      select: {
-        id: true,
-        email: true,
-        emailVerifiedAt: true,
-      },
-    });
+    const dispatchPayload = await prisma.$transaction(async (tx) => {
+      const lockedUsers = await tx.$queryRaw<
+        Array<{ id: string; email: string; email_verified_at: Date | null }>
+      >`SELECT id, email, email_verified_at FROM users WHERE id = ${userId}::uuid FOR UPDATE`;
 
-    if (!user) {
-      throw new AppError({
-        statusCode: 401,
-        code: "UNAUTHORIZED",
-        message: "Authentication required",
-      });
-    }
-
-    if (user.emailVerifiedAt !== null) {
-      throw new AppError({
-        statusCode: 400,
-        code: "EMAIL_ALREADY_VERIFIED",
-        message: "Email address is already verified",
-      });
-    }
-
-    const now = new Date();
-    if (otpResendCooldownMs > 0) {
-      const latestToken = await prisma.verificationToken.findFirst({
-        where: {
-          userId: user.id,
-          purpose: "email_verification",
-        },
-        orderBy: { createdAt: "desc" },
-        select: { createdAt: true },
-      });
-
-      if (
-        latestToken &&
-        now.getTime() - latestToken.createdAt.getTime() < otpResendCooldownMs
-      ) {
+      const user = lockedUsers[0];
+      if (!user) {
         throw new AppError({
-          statusCode: 429,
-          code: "OTP_RESEND_COOLDOWN",
-          message: "Please wait before requesting a new verification code",
+          statusCode: 401,
+          code: "UNAUTHORIZED",
+          message: "Authentication required",
         });
       }
-    }
 
-    const otpCode = generateOtpCode();
-    const tokenHash = hashToken(otpCode);
-    const expiresAt = new Date(now.getTime() + OTP_TTL_MS);
+      if (user.email_verified_at !== null) {
+        throw new AppError({
+          statusCode: 400,
+          code: "EMAIL_ALREADY_VERIFIED",
+          message: "Email address is already verified",
+        });
+      }
 
-    await prisma.$transaction(async (tx) => {
+      const now = new Date();
+      if (otpResendCooldownMs > 0) {
+        const latestToken = await tx.verificationToken.findFirst({
+          where: {
+            userId: user.id,
+            purpose: "email_verification",
+          },
+          orderBy: { createdAt: "desc" },
+          select: { createdAt: true },
+        });
+
+        if (
+          latestToken &&
+          now.getTime() - latestToken.createdAt.getTime() < otpResendCooldownMs
+        ) {
+          throw new AppError({
+            statusCode: 429,
+            code: "OTP_RESEND_COOLDOWN",
+            message: "Please wait before requesting a new verification code",
+          });
+        }
+      }
+
+      const otpCode = generateOtpCode();
+      const tokenHash = hashOtpCode({
+        purpose: "email_verification",
+        email: user.email,
+        code: otpCode,
+        pepper: otpPepper,
+      });
+      const expiresAt = new Date(now.getTime() + OTP_TTL_MS);
+
       await tx.verificationToken.updateMany({
         where: {
           userId: user.id,
@@ -468,18 +494,24 @@ export function createAuthService(options: AuthServiceOptions = {}) {
           expiresAt,
         },
       });
+
+      return {
+        email: user.email,
+        code: otpCode,
+        expiresAt,
+      };
     });
 
     await otpDispatcher({
-      email: user.email,
+      email: dispatchPayload.email,
       purpose: "email_verification",
-      code: otpCode,
-      expiresAt,
+      code: dispatchPayload.code,
+      expiresAt: dispatchPayload.expiresAt,
     });
 
     return {
       message: "Verification code sent",
-      expiresAt: expiresAt.toISOString(),
+      expiresAt: dispatchPayload.expiresAt.toISOString(),
     };
   }
 
@@ -498,6 +530,7 @@ export function createAuthService(options: AuthServiceOptions = {}) {
       orderBy: { createdAt: "desc" },
       select: {
         id: true,
+        email: true,
         tokenHash: true,
         attempts: true,
       },
@@ -513,7 +546,15 @@ export function createAuthService(options: AuthServiceOptions = {}) {
       throw createMaxAttemptsError();
     }
 
-    if (!verifyTokenHash(code, token.tokenHash)) {
+    if (
+      !verifyOtpCodeHash({
+        purpose: "email_verification",
+        email: token.email,
+        code,
+        expectedHash: token.tokenHash,
+        pepper: otpPepper,
+      })
+    ) {
       const updated = await prisma.verificationToken.update({
         where: { id: token.id },
         data: { attempts: { increment: 1 } },
@@ -598,21 +639,44 @@ export function createAuthService(options: AuthServiceOptions = {}) {
         "If an account with that email exists, a password reset code has been sent.",
     };
 
-    const user = await prisma.user.findUnique({
-      where: { email },
-      select: { id: true, email: true },
-    });
+    const dispatchPayload = await prisma.$transaction(async (tx) => {
+      const lockedUsers = await tx.$queryRaw<
+        Array<{ id: string; email: string }>
+      >`SELECT id, email FROM users WHERE email = ${email} FOR UPDATE`;
 
-    if (!user) {
-      return genericResponse;
-    }
+      const user = lockedUsers[0];
+      if (!user) {
+        return null;
+      }
 
-    const now = new Date();
-    const otpCode = generateOtpCode();
-    const tokenHash = hashToken(otpCode);
-    const expiresAt = new Date(now.getTime() + OTP_TTL_MS);
+      const now = new Date();
+      if (otpResendCooldownMs > 0) {
+        const latestToken = await tx.verificationToken.findFirst({
+          where: {
+            userId: user.id,
+            purpose: "password_reset",
+          },
+          orderBy: { createdAt: "desc" },
+          select: { createdAt: true },
+        });
 
-    await prisma.$transaction(async (tx) => {
+        if (
+          latestToken &&
+          now.getTime() - latestToken.createdAt.getTime() < otpResendCooldownMs
+        ) {
+          return null;
+        }
+      }
+
+      const otpCode = generateOtpCode();
+      const tokenHash = hashOtpCode({
+        purpose: "password_reset",
+        email: user.email,
+        code: otpCode,
+        pepper: otpPepper,
+      });
+      const expiresAt = new Date(now.getTime() + OTP_TTL_MS);
+
       await tx.verificationToken.updateMany({
         where: {
           email: user.email,
@@ -631,14 +695,22 @@ export function createAuthService(options: AuthServiceOptions = {}) {
           expiresAt,
         },
       });
+
+      return {
+        email: user.email,
+        code: otpCode,
+        expiresAt,
+      };
     });
 
-    await otpDispatcher({
-      email: user.email,
-      purpose: "password_reset",
-      code: otpCode,
-      expiresAt,
-    });
+    if (dispatchPayload) {
+      await otpDispatcher({
+        email: dispatchPayload.email,
+        purpose: "password_reset",
+        code: dispatchPayload.code,
+        expiresAt: dispatchPayload.expiresAt,
+      });
+    }
 
     return genericResponse;
   }
@@ -646,13 +718,13 @@ export function createAuthService(options: AuthServiceOptions = {}) {
   async function resetPassword(
     input: ResetPasswordBody,
   ): Promise<{ message: string }> {
-    const now = new Date();
+    const lookupNow = new Date();
     const token = await prisma.verificationToken.findFirst({
       where: {
         email: input.email,
         purpose: "password_reset",
         consumedAt: null,
-        expiresAt: { gt: now },
+        expiresAt: { gt: lookupNow },
       },
       orderBy: { createdAt: "desc" },
       select: {
@@ -678,7 +750,15 @@ export function createAuthService(options: AuthServiceOptions = {}) {
       throw createMaxAttemptsError();
     }
 
-    if (!verifyTokenHash(input.code, token.tokenHash)) {
+    if (
+      !verifyOtpCodeHash({
+        purpose: "password_reset",
+        email: input.email,
+        code: input.code,
+        expectedHash: token.tokenHash,
+        pepper: otpPepper,
+      })
+    ) {
       const updated = await prisma.verificationToken.update({
         where: { id: token.id },
         data: { attempts: { increment: 1 } },
@@ -696,6 +776,7 @@ export function createAuthService(options: AuthServiceOptions = {}) {
     const targetUserId = token.userId;
     const expectedTokenVersion = token.user.tokenVersion;
     const newPasswordHash = await hashPassword(input.newPassword, nodeEnv);
+    const consumedAt = new Date();
 
     await prisma.$transaction(async (tx) => {
       const consumed = await tx.verificationToken.updateMany({
@@ -703,9 +784,9 @@ export function createAuthService(options: AuthServiceOptions = {}) {
           id: token.id,
           consumedAt: null,
           attempts: { lt: OTP_MAX_ATTEMPTS },
-          expiresAt: { gt: now },
+          expiresAt: { gt: consumedAt },
         },
-        data: { consumedAt: now },
+        data: { consumedAt },
       });
 
       if (consumed.count !== 1) {
@@ -720,7 +801,7 @@ export function createAuthService(options: AuthServiceOptions = {}) {
           purpose: "password_reset",
           consumedAt: null,
         },
-        data: { consumedAt: now },
+        data: { consumedAt },
       });
 
       const updatedUser = await tx.user.updateMany({
@@ -760,61 +841,124 @@ export function createAuthService(options: AuthServiceOptions = {}) {
     }
 
     const identity = await verifyGoogleIdToken(idToken, googleClientId);
+    const normalizedSub = identity.sub.trim();
     const normalizedEmail = identity.email.trim().toLowerCase();
-    const now = new Date();
+
+    if (
+      identity.emailVerified !== true ||
+      normalizedSub.length === 0 ||
+      normalizedEmail.length === 0
+    ) {
+      throw new AppError({
+        statusCode: 401,
+        code: "INVALID_GOOGLE_TOKEN",
+        message: "Google account email must be verified",
+      });
+    }
+
+    const normalizedFullName =
+      identity.fullName.trim().length >= 2
+        ? identity.fullName.trim().slice(0, 120)
+        : (normalizedEmail.split("@")[0] ?? "MASAR User").slice(0, 120);
 
     const result = await prisma.$transaction(async (tx) => {
-      const bySub = await tx.user.findUnique({
-        where: { googleSub: identity.sub },
-        select: {
-          id: true,
-          email: true,
-          emailVerifiedAt: true,
-          tokenVersion: true,
-        },
-      });
+      const now = new Date();
+      const bySubRows = await tx.$queryRaw<
+        Array<{
+          id: string;
+          email: string;
+          email_verified_at: Date | null;
+          token_version: number;
+        }>
+      >`SELECT id, email, email_verified_at, token_version FROM users WHERE google_sub = ${normalizedSub} FOR UPDATE`;
 
-      let user = bySub;
+      const bySub = bySubRows[0];
+      let user: {
+        id: string;
+        email: string;
+        emailVerifiedAt: Date | null;
+        tokenVersion: number;
+      } | null = bySub
+        ? {
+            id: bySub.id,
+            email: bySub.email,
+            emailVerifiedAt: bySub.email_verified_at,
+            tokenVersion: bySub.token_version,
+          }
+        : null;
 
       if (!user) {
-        const byEmail = await tx.user.findUnique({
-          where: { email: normalizedEmail },
-          select: {
-            id: true,
-            email: true,
-            emailVerifiedAt: true,
-            googleSub: true,
-            tokenVersion: true,
-          },
-        });
+        const byEmailRows = await tx.$queryRaw<
+          Array<{
+            id: string;
+            email: string;
+            email_verified_at: Date | null;
+            google_sub: string | null;
+            token_version: number;
+          }>
+        >`SELECT id, email, email_verified_at, google_sub, token_version FROM users WHERE email = ${normalizedEmail} FOR UPDATE`;
+
+        const byEmail = byEmailRows[0];
 
         if (byEmail) {
-          if (byEmail.googleSub && byEmail.googleSub !== identity.sub) {
+          if (byEmail.google_sub && byEmail.google_sub !== normalizedSub) {
             throw new AppError({
               statusCode: 409,
               code: "GOOGLE_ACCOUNT_CONFLICT",
               message: "This email is already linked to another Google account",
             });
           }
-          user = await tx.user.update({
-            where: { id: byEmail.id },
-            data: {
-              googleSub: identity.sub,
-              emailVerifiedAt: byEmail.emailVerifiedAt ?? now,
-            },
-            select: {
-              id: true,
-              email: true,
-              emailVerifiedAt: true,
-              tokenVersion: true,
-            },
-          });
+
+          if (byEmail.email_verified_at === null) {
+            // Safe Verified Claim: neutralize any unverified local account squatter
+            // by clearing passwordHash, revoking existing sessions, resetting
+            // unverified profile fields, and consuming open OTP tokens.
+            user = await tx.user.update({
+              where: { id: byEmail.id },
+              data: {
+                googleSub: normalizedSub,
+                emailVerifiedAt: now,
+                passwordHash: null,
+                tokenVersion: { increment: 1 },
+                fullName: normalizedFullName,
+                phone: null,
+              },
+              select: {
+                id: true,
+                email: true,
+                emailVerifiedAt: true,
+                tokenVersion: true,
+              },
+            });
+
+            await tx.verificationToken.updateMany({
+              where: {
+                OR: [{ userId: byEmail.id }, { email: byEmail.email }],
+                purpose: { in: ["email_verification", "password_reset"] },
+                consumedAt: null,
+              },
+              data: { consumedAt: now },
+            });
+          } else {
+            user = await tx.user.update({
+              where: { id: byEmail.id },
+              data: {
+                googleSub: normalizedSub,
+              },
+              select: {
+                id: true,
+                email: true,
+                emailVerifiedAt: true,
+                tokenVersion: true,
+              },
+            });
+          }
         } else {
           user = await tx.user.create({
             data: {
               email: normalizedEmail,
-              fullName: identity.fullName,
-              googleSub: identity.sub,
+              fullName: normalizedFullName,
+              googleSub: normalizedSub,
               emailVerifiedAt: now,
               passwordHash: null,
             },
@@ -857,6 +1001,7 @@ export function createAuthService(options: AuthServiceOptions = {}) {
   return {
     signup,
     login,
+    logout,
     getMe,
     resendEmailVerification,
     verifyEmail,
