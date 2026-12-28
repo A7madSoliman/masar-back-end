@@ -1,5 +1,5 @@
-import type { RequestHandler } from "express";
-import { rateLimit } from "express-rate-limit";
+import type { Request, RequestHandler } from "express";
+import { ipKeyGenerator, rateLimit } from "express-rate-limit";
 import { jsendFail } from "../utils/jsend.js";
 
 export interface RateLimiterOverrides {
@@ -13,6 +13,43 @@ export interface CreateRateLimiterOptions {
   windowMs: number;
   limit: number;
   message?: string;
+}
+
+export type AccountRateLimitKeySource = "bodyEmail" | "authUser";
+
+export interface CreateAccountRateLimiterOptions extends CreateRateLimiterOptions {
+  scope: string;
+  keySource: AccountRateLimitKeySource;
+}
+
+const MAX_RAW_EMAIL_KEY_LENGTH = 320;
+
+function extractNormalizedEmailKey(req: Request): string | null {
+  const body: unknown = req.body;
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    return null;
+  }
+
+  const rawEmail = (body as Record<string, unknown>).email;
+  if (typeof rawEmail !== "string") {
+    return null;
+  }
+
+  const bounded =
+    rawEmail.length > MAX_RAW_EMAIL_KEY_LENGTH
+      ? rawEmail.slice(0, MAX_RAW_EMAIL_KEY_LENGTH)
+      : rawEmail;
+  const normalized = bounded.trim().toLowerCase();
+  return normalized.length > 0 ? normalized : null;
+}
+
+function extractAuthenticatedUserKey(req: Request): string | null {
+  const userId = req.user?.id;
+  if (typeof userId !== "string") {
+    return null;
+  }
+  const trimmed = userId.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 export function createRateLimiter(
@@ -30,6 +67,42 @@ export function createRateLimiter(
     limit: options.limit,
     standardHeaders: "draft-8",
     legacyHeaders: false,
+    handler: (_req, res) => {
+      res.status(429).json(
+        jsendFail({
+          code: "RATE_LIMIT_EXCEEDED",
+          message,
+        }),
+      );
+    },
+  });
+}
+
+export function createAccountRateLimiter(
+  options: CreateAccountRateLimiterOptions,
+): RequestHandler {
+  if (!options.enabled) {
+    return (_req, _res, next) => next();
+  }
+
+  const message =
+    options.message ?? "Too many requests. Please try again later.";
+
+  return rateLimit({
+    windowMs: options.windowMs,
+    limit: options.limit,
+    standardHeaders: "draft-8",
+    legacyHeaders: false,
+    keyGenerator: (req) => {
+      const accountKey =
+        options.keySource === "authUser"
+          ? extractAuthenticatedUserKey(req)
+          : extractNormalizedEmailKey(req);
+      if (accountKey) {
+        return `acct:${options.scope}:${accountKey}`;
+      }
+      return `ip:${options.scope}:${ipKeyGenerator(req.ip ?? "")}`;
+    },
     handler: (_req, res) => {
       res.status(429).json(
         jsendFail({
@@ -69,12 +142,47 @@ export function createAuthMutationRateLimiter(
   });
 }
 
+export function createAuthAccountRateLimiter(
+  enabled: boolean,
+  scope: string,
+  overrides: RateLimiterOverrides = {},
+): RequestHandler {
+  return createAccountRateLimiter({
+    enabled,
+    scope,
+    keySource: "bodyEmail",
+    windowMs: overrides.windowMs ?? DEFAULT_WINDOW_MS,
+    limit: overrides.limit ?? 10,
+    message:
+      overrides.message ??
+      "Too many authentication attempts. Please try again later.",
+  });
+}
+
 export function createOtpRateLimiter(
   enabled: boolean,
   overrides: RateLimiterOverrides = {},
 ): RequestHandler {
   return createRateLimiter({
     enabled,
+    windowMs: overrides.windowMs ?? DEFAULT_WINDOW_MS,
+    limit: overrides.limit ?? 10,
+    message:
+      overrides.message ??
+      "Too many verification requests. Please try again later.",
+  });
+}
+
+export function createOtpAccountRateLimiter(
+  enabled: boolean,
+  scope: string,
+  keySource: AccountRateLimitKeySource,
+  overrides: RateLimiterOverrides = {},
+): RequestHandler {
+  return createAccountRateLimiter({
+    enabled,
+    scope,
+    keySource,
     windowMs: overrides.windowMs ?? DEFAULT_WINDOW_MS,
     limit: overrides.limit ?? 10,
     message:

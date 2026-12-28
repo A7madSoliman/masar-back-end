@@ -1,4 +1,4 @@
-import type { ErrorRequestHandler } from "express";
+import type { ErrorRequestHandler, Request } from "express";
 import { z, ZodError } from "zod";
 import { env } from "../config/env.js";
 import { AppError } from "../utils/app-error.js";
@@ -27,12 +27,31 @@ function getPrismaErrorCode(err: unknown): string | null {
   return typeof code === "string" ? code : null;
 }
 
+function logServerError(
+  req: Request,
+  error: Error,
+  details: { statusCode: number; code: string; prismaCode?: string | null },
+): void {
+  const sanitizedPath = req.baseUrl ? `${req.baseUrl}${req.path}` : req.path;
+  console.error("Server error", {
+    timestamp: new Date().toISOString(),
+    method: req.method,
+    path: sanitizedPath,
+    statusCode: details.statusCode,
+    code: details.code,
+    errorName: error.name,
+    message: error.message,
+    ...(details.prismaCode ? { prismaCode: details.prismaCode } : {}),
+    ...(error.stack ? { stack: error.stack } : {}),
+  });
+}
+
 export function createErrorMiddleware(
   options: ErrorMiddlewareOptions,
 ): ErrorRequestHandler {
   const { isProduction } = options;
 
-  return (err, _req, res, _next) => {
+  return (err, req, res, _next) => {
     if (err instanceof ZodError) {
       const flattened = z.flattenError(err);
       const hasFieldErrors = Object.keys(flattened.fieldErrors).length > 0;
@@ -68,6 +87,13 @@ export function createErrorMiddleware(
     }
 
     if (err instanceof AppError) {
+      if (err.statusCode >= 500) {
+        logServerError(req, err, {
+          statusCode: err.statusCode,
+          code: err.code,
+        });
+      }
+
       if (err.jsendStatus === "fail") {
         res.status(err.statusCode).json(
           jsendFail({
@@ -111,9 +137,11 @@ export function createErrorMiddleware(
 
     const unexpected = err instanceof Error ? err : new Error("Unknown error");
 
-    if (!isProduction) {
-      console.error("Unhandled error:", unexpected);
-    }
+    logServerError(req, unexpected, {
+      statusCode: 500,
+      code: "INTERNAL_ERROR",
+      prismaCode,
+    });
 
     res.status(500).json(
       jsendError(isProduction ? "Internal server error" : unexpected.message, {

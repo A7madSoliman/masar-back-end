@@ -4,6 +4,7 @@ import express from "express";
 import type { Express } from "express";
 import helmet from "helmet";
 import { env } from "./config/env.js";
+import type { TrustProxySetting } from "./config/env.js";
 import { createErrorMiddleware } from "./middlewares/error.middleware.js";
 import { notFoundMiddleware } from "./middlewares/not-found.middleware.js";
 import { createBaselineRateLimiter } from "./middlewares/rate-limit.middleware.js";
@@ -18,17 +19,21 @@ import type { PaymentGateway } from "./services/payment-gateway.service.js";
 export interface CreateAppOptions {
   nodeEnv?: "development" | "test" | "production";
   frontendOrigin?: string;
+  trustProxy?: TrustProxySetting;
   enableRateLimit?: boolean;
   rateLimit?: {
     windowMs?: number;
     baselineLimit?: number;
     authMutationLimit?: number;
+    accountAuthMutationLimit?: number;
     otpLimit?: number;
+    accountOtpLimit?: number;
   };
   auth?: {
     cookieName?: string;
     jwtSecret?: string;
     jwtExpiresIn?: string;
+    otpPepper?: string;
     otpDispatcher?: OtpDispatcher;
     otpResendCooldownMs?: number;
     googleClientId?: string;
@@ -51,6 +56,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
 
   const app = express();
 
+  app.set("trust proxy", options.trustProxy ?? env.TRUST_PROXY);
   app.disable("x-powered-by");
 
   app.use(helmet());
@@ -90,10 +96,13 @@ export function createApp(options: CreateAppOptions = {}): Express {
       enableRateLimit: shouldEnableRateLimit,
       rateLimitWindowMs: options.rateLimit?.windowMs,
       authMutationLimit: options.rateLimit?.authMutationLimit,
+      accountAuthMutationLimit: options.rateLimit?.accountAuthMutationLimit,
       otpLimit: options.rateLimit?.otpLimit,
+      accountOtpLimit: options.rateLimit?.accountOtpLimit,
       cookieName: options.auth?.cookieName,
       jwtSecret: options.auth?.jwtSecret,
       jwtExpiresIn: options.auth?.jwtExpiresIn,
+      otpPepper: options.auth?.otpPepper,
       otpDispatcher: options.auth?.otpDispatcher,
       otpResendCooldownMs: options.auth?.otpResendCooldownMs,
       googleClientId: options.auth?.googleClientId,
