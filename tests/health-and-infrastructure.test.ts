@@ -765,6 +765,60 @@ describe("BE-001 Core Express & PostgreSQL Infrastructure", () => {
     }
   });
 
+  it("enforces BE-004 payment fingerprint and reference counter CHECK constraints plus the pending-payment partial unique index", async () => {
+    async function capturePgError(
+      operation: Promise<unknown>,
+    ): Promise<string> {
+      try {
+        await operation;
+        return "";
+      } catch (err) {
+        return err instanceof Error
+          ? `${err.message} ${JSON.stringify(err, Object.getOwnPropertyNames(err))}`
+          : String(err);
+      }
+    }
+
+    const badFingerprintError = await capturePgError(
+      prisma.payment.create({
+        data: {
+          idempotencyKey: `infra-fp-${Date.now()}`,
+          amountCents: 5000,
+          currency: "USD",
+          status: "pending",
+          provider: "pending",
+          requestFingerprint: "not-a-sha256-hex",
+        },
+      }),
+    );
+    expect(badFingerprintError).toContain(
+      "payments_request_fingerprint_format_check",
+    );
+    expect(badFingerprintError).toMatch(/23514|violates check constraint/i);
+
+    const negativeCounterError = await capturePgError(
+      prisma.referenceCounter.create({
+        data: { scope: `infra:negative:${Date.now()}`, value: -1 },
+      }),
+    );
+    expect(negativeCounterError).toContain(
+      "reference_counters_value_non_negative_check",
+    );
+    expect(negativeCounterError).toMatch(/23514|violates check constraint/i);
+
+    const indexRows = await prisma.$queryRaw<
+      Array<{ indexname: string; indexdef: string }>
+    >`
+      SELECT indexname, indexdef
+      FROM pg_indexes
+      WHERE schemaname = 'public'
+        AND indexname = 'payments_booking_hold_id_pending_key'
+    `;
+    expect(indexRows).toHaveLength(1);
+    expect(indexRows[0]?.indexdef).toContain("(booking_hold_id)");
+    expect(indexRows[0]?.indexdef).toMatch(/WHERE.*status = 'pending'/i);
+  });
+
   it("enforces seed production hard-refusal and non-default SEED_DEV_PASSWORD", () => {
     const validBaseEnv: NodeJS.ProcessEnv = {
       NODE_ENV: "development",

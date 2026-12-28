@@ -66,6 +66,8 @@ export function createRateLimiter(
     limit: options.limit,
     standardHeaders: "draft-8",
     legacyHeaders: false,
+    // Explicit IPv6-safe IP keying (subnet /56 bucket via ipKeyGenerator).
+    keyGenerator: (req) => ipKeyGenerator(req.ip ?? ""),
     handler: (_req, res) => {
       res.status(429).json(
         jsendFail({
@@ -201,5 +203,32 @@ export function createOtpAccountRateLimiter(
     message:
       overrides.message ??
       "Too many verification requests. Please try again later.",
+  });
+}
+
+export function createBookingHoldRateLimiter(
+  enabled: boolean,
+  overrides: RateLimiterOverrides = {},
+): RequestHandler {
+  return createRateLimiter({
+    enabled,
+    windowMs: overrides.windowMs ?? DEFAULT_WINDOW_MS,
+    limit: overrides.limit ?? 30,
+    message:
+      overrides.message ??
+      "Too many booking hold requests. Please try again later.",
+  });
+}
+
+export function createBookingPaymentRateLimiter(
+  enabled: boolean,
+  overrides: RateLimiterOverrides = {},
+): RequestHandler {
+  return createRateLimiter({
+    enabled,
+    windowMs: overrides.windowMs ?? DEFAULT_WINDOW_MS,
+    limit: overrides.limit ?? 30,
+    message:
+      overrides.message ?? "Too many payment attempts. Please try again later.",
   });
 }

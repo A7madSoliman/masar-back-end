@@ -23,6 +23,7 @@ vehicle_classes ──< vehicle_models
 booking_holds >── vehicle_classes / vehicle_models
 booking_holds ──? trips ──1 payments ──1 receipts
 users / organizations / organization_members ──< trips
+reference_counters (standalone atomic trip/receipt reference sequences)
 inquiries (standalone public submissions)
 ```
 
@@ -265,26 +266,29 @@ Immutable confirmed booking record produced atomically on successful prepaid pay
 
 ### 9. `payments`
 
-Authoritative prepaid payment record guarded by an `idempotency_key`. Multiple failed/cancelled attempts may exist before one `succeeded` payment links to a confirmed trip.
+Authoritative prepaid payment record guarded by an `idempotency_key`. Each checkout attempt is persisted as a `pending` payment intent before any payment-gateway call; multiple failed/cancelled attempts may exist before one `succeeded` payment links to a confirmed trip.
 
-| Column               | Type           | Constraints / Notes                                                             |
-| -------------------- | -------------- | ------------------------------------------------------------------------------- |
-| `id`                 | `UUID`         | PK                                                                              |
-| `trip_id`            | `UUID`         | `NULL`, FK → `trips(id)` (`ON DELETE RESTRICT`)                                 |
-| `booking_hold_id`    | `UUID`         | `NULL`, FK → `booking_holds(id)` (`ON DELETE RESTRICT`)                         |
-| `idempotency_key`    | `VARCHAR(128)` | `NOT NULL`, `UNIQUE`                                                            |
-| `amount_cents`       | `INTEGER`      | `NOT NULL`, `CHECK (amount_cents > 0)`                                          |
-| `currency`           | `CHAR(3)`      | `NOT NULL DEFAULT 'USD'`                                                        |
-| `status`             | `VARCHAR(16)`  | `NOT NULL`, `CHECK (status IN ('pending', 'succeeded', 'failed', 'cancelled'))` |
-| `provider`           | `VARCHAR(40)`  | `NOT NULL` (e.g., `simulated`, future gateway)                                  |
-| `provider_reference` | `VARCHAR(128)` | `NULL`                                                                          |
-| `paid_at`            | `TIMESTAMPTZ`  | `NULL`                                                                          |
-| `created_at`         | `TIMESTAMPTZ`  | `NOT NULL DEFAULT NOW()`                                                        |
-| `updated_at`         | `TIMESTAMPTZ`  | `NOT NULL`                                                                      |
+| Column                | Type           | Constraints / Notes                                                                                               |
+| --------------------- | -------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `id`                  | `UUID`         | PK                                                                                                                |
+| `trip_id`             | `UUID`         | `NULL`, FK → `trips(id)` (`ON DELETE RESTRICT`)                                                                   |
+| `booking_hold_id`     | `UUID`         | `NULL`, FK → `booking_holds(id)` (`ON DELETE RESTRICT`)                                                           |
+| `idempotency_key`     | `VARCHAR(128)` | `NOT NULL`, `UNIQUE`                                                                                              |
+| `amount_cents`        | `INTEGER`      | `NOT NULL`, `CHECK (amount_cents > 0)`                                                                            |
+| `currency`            | `CHAR(3)`      | `NOT NULL DEFAULT 'USD'`                                                                                          |
+| `status`              | `VARCHAR(16)`  | `NOT NULL`, `CHECK (status IN ('pending', 'succeeded', 'failed', 'cancelled'))`                                   |
+| `provider`            | `VARCHAR(40)`  | `NOT NULL` (e.g., `simulated`, future gateway; `'pending'` placeholder while an in-flight attempt awaits capture) |
+| `provider_reference`  | `VARCHAR(128)` | `NULL` (set when the gateway returns an outcome; retained on `pending` rows for reconciliation)                   |
+| `request_fingerprint` | `CHAR(64)`     | `NULL` (canonical SHA-256 of normalized checkout request payload; `NULL` for legacy/seeded rows)                  |
+| `paid_at`             | `TIMESTAMPTZ`  | `NULL`                                                                                                            |
+| `created_at`          | `TIMESTAMPTZ`  | `NOT NULL DEFAULT NOW()`                                                                                          |
+| `updated_at`          | `TIMESTAMPTZ`  | `NOT NULL`                                                                                                        |
 
 **Constraints & Indexes:**
 
 - Partial unique index: `UNIQUE (trip_id) WHERE status = 'succeeded' AND trip_id IS NOT NULL` — enforces at most one succeeded payment per trip while retaining failed/cancelled attempt history
+- Partial unique index (`payments_booking_hold_id_pending_key`): `UNIQUE (booking_hold_id) WHERE status = 'pending'` — allows at most one in-flight payment intent per booking hold so concurrent retries receive `409 PAYMENT_IN_PROGRESS` instead of double-charging
+- `CHECK (request_fingerprint IS NULL OR request_fingerprint ~ '^[0-9a-f]{64}$')`
 - Index: `(trip_id, status)` and `(booking_hold_id)`
 
 ---
@@ -327,6 +331,24 @@ Public contact and corporate quote inquiries submitted via `/contact`.
 
 ---
 
+### 12. `reference_counters`
+
+Atomic, row-locked sequence allocators backing deterministic trip (`MSR-YYYYMMDD-NNNN`) and receipt (`RCP-YYYYMM-NNNN`) references.
+
+| Column       | Type          | Constraints / Notes                                                         |
+| ------------ | ------------- | --------------------------------------------------------------------------- |
+| `scope`      | `VARCHAR(32)` | PK — `trip:YYYYMMDD` or `receipt:YYYYMM`                                    |
+| `value`      | `INTEGER`     | `NOT NULL DEFAULT 0`, `CHECK (value >= 0)` — last allocated sequence ≤ 9999 |
+| `updated_at` | `TIMESTAMPTZ` | `NOT NULL`                                                                  |
+
+**Allocation rules:**
+
+- Checkout Stage 3 locks rows in strict order (`booking_holds` → `trip:YYYYMMDD` → `receipt:YYYYMM`) and increments each counter via `INSERT ... ON CONFLICT DO UPDATE ... RETURNING value` inside the same transaction that consumes the hold and creates `trips`/`receipts`.
+- Sequences above `9999` roll back finalization and surface `503 CHECKOUT_REFERENCE_EXHAUSTED`; no random retry loop or duplicate charge is possible.
+- The migration backfills counters from pre-existing trip/receipt references, and `prisma/seed.ts` advances them with `GREATEST(...)` for seeded rows so deterministic allocations never collide.
+
+---
+
 ## Architectural Rationale
 
 1. **Snapshot immutability (`trips`, `receipts`):** Catalog changes to vehicle class names, model labels, or pricing rules must never alter historical confirmed trips or issued receipts. Freezing `fare_cents`, vehicle snapshots, requester name, and `snapshot_json` guarantees audit accuracy and matches the frontend's immutable confirmation and receipt sheets.
@@ -336,3 +358,5 @@ Public contact and corporate quote inquiries submitted via `/contact`.
 5. **Integer cents (`fare_cents`, `amount_cents`):** Eliminates binary floating-point rounding bugs while staying 1:1 with the frontend's whole illustrative USD formatting (`12000` cents ↔ `$120`).
 6. **UTC `TIMESTAMPTZ` storage with `Africa/Cairo` display:** Ensures deterministic sorting, UTC-month statement grouping (`STM-YYYY-MM`), and DST-safe scheduling while letting the frontend render `Africa/Cairo` (and future market timezones) independently of UI language.
 7. **Prepaid-only lifecycle vs payment separation:** `trips.status` (`booked`, `inProgress`, `completed`, `cancelled`) tracks service execution independently from `trips.payment_status` (`paid`). Postpaid credit billing is excluded by design.
+8. **Staged checkout around the payment gateway:** Checkout runs in three stages: (1) a short transaction validates the hold and persists a `pending` payment intent with `request_fingerprint` plus an in-flight grace extension of `booking_holds.expires_at` (never shortened); (2) the payment gateway is called outside any transaction or row lock; (3) a short transaction locks the hold and reference counters, consumes the hold, finalizes the payment, and creates `trips` + `receipts`. A pending row that cannot be finalized after capture is retained with its provider reference for reconciliation/refund and blocks retries (`409 PAYMENT_IN_PROGRESS`) rather than charging again.
+9. **Deterministic reference allocation:** `reference_counters` replaces random 4-digit suffixes and retry loops; counters are locked in a fixed order (`trip:YYYYMMDD` then `receipt:YYYYMM`) after the hold lock, guaranteeing deadlock-free serial allocation within the `0001..9999` range.

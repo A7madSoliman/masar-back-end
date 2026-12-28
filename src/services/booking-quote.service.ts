@@ -173,6 +173,64 @@ export interface BookingQuoteServiceOptions {
   now?: () => Date;
 }
 
+export const SCHEDULED_AT_PAST_SKEW_MS = 5 * 60 * 1000;
+
+export interface SchedulingInput {
+  timing: BookingTiming;
+  scheduledAt?: string | null;
+}
+
+/**
+ * Resolves the authoritative scheduled instant used for availability windows
+ * and fare evaluation:
+ * - `onDemand` bookings always start at server `now`; any client-supplied
+ *   `scheduledAt` is ignored so callers cannot backdate or postdate them.
+ * - `scheduled` bookings require an explicit timestamp not older than the
+ *   small clock-skew allowance.
+ */
+export function resolveEffectiveScheduledAt(
+  input: SchedulingInput,
+  now: Date,
+): Date {
+  if (input.timing === "onDemand") {
+    return now;
+  }
+
+  if (!input.scheduledAt) {
+    throw new AppError({
+      statusCode: 400,
+      code: "VALIDATION_ERROR",
+      message: "scheduledAt is required for scheduled bookings",
+      fields: {
+        scheduledAt: ["scheduledAt is required for scheduled bookings"],
+      },
+    });
+  }
+
+  const parsed = new Date(input.scheduledAt);
+  if (Number.isNaN(parsed.getTime())) {
+    throw new AppError({
+      statusCode: 400,
+      code: "VALIDATION_ERROR",
+      message: "scheduledAt must be a valid ISO-8601 datetime",
+      fields: {
+        scheduledAt: ["scheduledAt must be a valid ISO-8601 datetime"],
+      },
+    });
+  }
+
+  if (parsed.getTime() < now.getTime() - SCHEDULED_AT_PAST_SKEW_MS) {
+    throw new AppError({
+      statusCode: 422,
+      code: "SCHEDULED_AT_IN_PAST",
+      message: "scheduledAt must not be in the past",
+      fields: { scheduledAt: ["scheduledAt must not be in the past"] },
+    });
+  }
+
+  return parsed;
+}
+
 export function computeBookingWindow(
   scheduledAt: Date,
   service: BookingService,
@@ -407,9 +465,7 @@ export async function resolveAndValidateVehicleSelection(
     });
   }
 
-  const effectiveScheduledAt = input.scheduledAt
-    ? new Date(input.scheduledAt)
-    : now;
+  const effectiveScheduledAt = resolveEffectiveScheduledAt(input, now);
   const window = computeBookingWindow(
     effectiveScheduledAt,
     input.service,
@@ -466,9 +522,7 @@ export function createBookingQuoteService(
     input: BookingSearchBody,
   ): Promise<BookingSearchResultDto> {
     const now = getNow();
-    const effectiveScheduledAt = input.scheduledAt
-      ? new Date(input.scheduledAt)
-      : now;
+    const effectiveScheduledAt = resolveEffectiveScheduledAt(input, now);
     const window = computeBookingWindow(
       effectiveScheduledAt,
       input.service,
