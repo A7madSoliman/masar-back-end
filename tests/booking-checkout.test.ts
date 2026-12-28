@@ -1,5 +1,13 @@
 import request from "supertest";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { createApp } from "../src/app.js";
 import { env } from "../src/config/env.js";
 import { disconnectPrisma, prisma } from "../src/config/prisma.js";
@@ -1957,6 +1965,398 @@ describe("BE-004 Expiring Holds & Atomic Prepaid Checkout", () => {
       expect(declineGateway.calls).toHaveLength(2);
     });
 
+    it("caps repeated Stage-1 grace extensions at createdAt + holdTtlMs + IN_FLIGHT_HOLD_GRACE_MS across declined/cancelled retries", async () => {
+      const scriptedGateway = createScriptedGateway((chargeRequest) => ({
+        status:
+          chargeRequest.simulateOutcome === "cancellation"
+            ? "cancelled"
+            : "failed",
+        provider: "test-gateway",
+        providerReference: `cap_grace_${chargeRequest.idempotencyKey}`,
+        card: null,
+        failureMessage:
+          chargeRequest.simulateOutcome === "cancellation"
+            ? "Cancelled"
+            : "Declined",
+      }));
+      const app = createCustomBookingApp({
+        paymentGateway: scriptedGateway.gateway,
+        holdTtlMs: DEFAULT_HOLD_TTL_MS,
+      });
+
+      const holdRes = await createHoldViaApi(app, {}, personalUserA.cookie);
+      expect(holdRes.status).toBe(201);
+      const holdId = holdRes.body.data.hold.id as string;
+      const maxGraceCeilingMs =
+        BASE_NOW_MS + DEFAULT_HOLD_TTL_MS + IN_FLIGHT_HOLD_GRACE_MS;
+
+      // Attempt 1 at T+9m: extends from T+10m to T+11m.
+      currentNowMs = BASE_NOW_MS + 9 * 60 * 1000;
+      const attempt1 = await checkoutViaApi(
+        app,
+        holdId,
+        `${TEST_IDEMPOTENCY_PREFIX}grace-cap-1`,
+        { cookie: personalUserA.cookie, body: { simulateOutcome: "failure" } },
+      );
+      expect(attempt1.status).toBe(402);
+
+      // Attempt 2 at T+10m30s: reaches ceiling T+12m (never T+12m30s).
+      currentNowMs = BASE_NOW_MS + 10 * 60 * 1000 + 30_000;
+      const attempt2 = await checkoutViaApi(
+        app,
+        holdId,
+        `${TEST_IDEMPOTENCY_PREFIX}grace-cap-2`,
+        { cookie: personalUserA.cookie, body: { simulateOutcome: "failure" } },
+      );
+      expect(attempt2.status).toBe(402);
+
+      const holdAfterAttempt2 = await prisma.bookingHold.findUnique({
+        where: { id: holdId },
+        select: { expiresAt: true },
+      });
+      expect(holdAfterAttempt2?.expiresAt.getTime()).toBe(maxGraceCeilingMs);
+
+      // Attempt 3 at T+11m30s: still strictly capped at T+12m (never T+13m30s).
+      currentNowMs = BASE_NOW_MS + 11 * 60 * 1000 + 30_000;
+      const attempt3 = await checkoutViaApi(
+        app,
+        holdId,
+        `${TEST_IDEMPOTENCY_PREFIX}grace-cap-3`,
+        {
+          cookie: personalUserA.cookie,
+          body: { simulateOutcome: "cancellation" },
+        },
+      );
+      expect(attempt3.status).toBe(409);
+      expect(attempt3.body.data.code).toBe("PAYMENT_CANCELLED");
+
+      const holdAfterAttempt3 = await prisma.bookingHold.findUnique({
+        where: { id: holdId },
+        select: { status: true, expiresAt: true },
+      });
+      expect(holdAfterAttempt3).toEqual({
+        status: "active",
+        expiresAt: new Date(maxGraceCeilingMs),
+      });
+
+      // Past T+12m ceiling: hold expires cleanly without calling the gateway.
+      currentNowMs = maxGraceCeilingMs + 1000;
+      const attempt4 = await checkoutViaApi(
+        app,
+        holdId,
+        `${TEST_IDEMPOTENCY_PREFIX}grace-cap-4`,
+        { cookie: personalUserA.cookie },
+      );
+      expect(attempt4.status).toBe(410);
+      expect(attempt4.body.data.code).toBe("HOLD_EXPIRED");
+      expect(scriptedGateway.calls).toHaveLength(3);
+    });
+
+    it("emits sanitized reconciliation and gateway error logs without card/token/PII leakage on 502, slow-capture 410, and Stage-3 overflow", async () => {
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      const secretToken = "tok_ultra_secret_never_log_987654";
+
+      try {
+        // 1. Stage-2 gateway throw -> 502 with sanitized payment_gateway_error log.
+        const throwingGateway = createScriptedGateway(() => {
+          throw new Error("Simulated upstream gateway timeout");
+        });
+        const throwingApp = createCustomBookingApp({
+          paymentGateway: throwingGateway.gateway,
+        });
+        const hold1Res = await createHoldViaApi(
+          throwingApp,
+          {},
+          personalUserA.cookie,
+        );
+        const hold1Id = hold1Res.body.data.hold.id as string;
+
+        const res502 = await checkoutViaApi(
+          throwingApp,
+          hold1Id,
+          `${TEST_IDEMPOTENCY_PREFIX}log-502`,
+          {
+            cookie: personalUserA.cookie,
+            body: {
+              paymentMethod: {
+                type: "card",
+                brand: "visa",
+                last4: "4242",
+                token: secretToken,
+              },
+            },
+          },
+        );
+        expect(res502.status).toBe(502);
+
+        const payment1 = await prisma.payment.findFirst({
+          where: { bookingHoldId: hold1Id },
+          select: { id: true },
+        });
+        const gatewayErrorEntry = errorSpy.mock.calls.find(
+          (args) =>
+            typeof args[1] === "object" &&
+            args[1] !== null &&
+            (args[1] as Record<string, unknown>).event ===
+              "payment_gateway_error",
+        );
+        expect(gatewayErrorEntry).toBeDefined();
+        expect(gatewayErrorEntry?.[1]).toMatchObject({
+          event: "payment_gateway_error",
+          paymentId: payment1?.id,
+          holdId: hold1Id,
+          errorName: "Error",
+          errorMessage: "Simulated upstream gateway timeout",
+        });
+
+        // 2. Stage-3 slow capture expiry -> 410 with payment_reconciliation_required log.
+        errorSpy.mockClear();
+        const slowGateway = createScriptedGateway(() => {
+          currentNowMs =
+            BASE_NOW_MS + DEFAULT_HOLD_TTL_MS + IN_FLIGHT_HOLD_GRACE_MS + 5_000;
+          return {
+            status: "succeeded",
+            provider: "test-gateway",
+            providerReference: "test_log_late_capture",
+            card: { brand: "visa", last4: "4242" },
+          };
+        });
+        const slowApp = createCustomBookingApp({
+          paymentGateway: slowGateway.gateway,
+        });
+        const hold2Res = await createHoldViaApi(
+          slowApp,
+          { vehicleModelId: "bmw-5-series" },
+          personalUserA.cookie,
+        );
+        const hold2Id = hold2Res.body.data.hold.id as string;
+
+        const res410 = await checkoutViaApi(
+          slowApp,
+          hold2Id,
+          `${TEST_IDEMPOTENCY_PREFIX}log-410`,
+          {
+            cookie: personalUserA.cookie,
+            body: {
+              paymentMethod: {
+                type: "card",
+                brand: "visa",
+                last4: "4242",
+                token: secretToken,
+              },
+            },
+          },
+        );
+        expect(res410.status).toBe(410);
+
+        const payment2 = await prisma.payment.findFirst({
+          where: { bookingHoldId: hold2Id },
+          select: { id: true },
+        });
+        const lateCaptureLog = errorSpy.mock.calls.find(
+          (args) =>
+            typeof args[1] === "object" &&
+            args[1] !== null &&
+            (args[1] as Record<string, unknown>).event ===
+              "payment_reconciliation_required",
+        );
+        expect(lateCaptureLog).toBeDefined();
+        expect(lateCaptureLog?.[1]).toMatchObject({
+          event: "payment_reconciliation_required",
+          paymentId: payment2?.id,
+          holdId: hold2Id,
+          provider: "test-gateway",
+          providerReference: "test_log_late_capture",
+          amountCents: hold2Res.body.data.hold.quotedFareCents,
+          currency: "USD",
+          reason: "hold_expired_during_capture",
+          metadataPersisted: true,
+        });
+
+        // 3. Stage-3 reference overflow -> 503 with payment_reconciliation_required log.
+        errorSpy.mockClear();
+        currentNowMs = BASE_NOW_MS;
+        await setReferenceCounter(TEST_TRIP_COUNTER_SCOPE, 9999);
+        const overflowGateway = createScriptedGateway(() => ({
+          status: "succeeded",
+          provider: "test-gateway",
+          providerReference: "test_log_overflow_capture",
+          card: { brand: "visa", last4: "4242" },
+        }));
+        const overflowApp = createCustomBookingApp({
+          paymentGateway: overflowGateway.gateway,
+        });
+        const hold3Res = await createHoldViaApi(
+          overflowApp,
+          { vehicleClassId: "luxury-sedan", vehicleModelId: "bmw-7-series" },
+          personalUserA.cookie,
+        );
+        const hold3Id = hold3Res.body.data.hold.id as string;
+
+        const res503 = await checkoutViaApi(
+          overflowApp,
+          hold3Id,
+          `${TEST_IDEMPOTENCY_PREFIX}log-503`,
+          {
+            cookie: personalUserA.cookie,
+            body: {
+              paymentMethod: {
+                type: "card",
+                brand: "visa",
+                last4: "4242",
+                token: secretToken,
+              },
+            },
+          },
+        );
+        expect(res503.status).toBe(503);
+
+        const payment3 = await prisma.payment.findFirst({
+          where: { bookingHoldId: hold3Id },
+          select: { id: true },
+        });
+        const overflowLog = errorSpy.mock.calls.find(
+          (args) =>
+            typeof args[1] === "object" &&
+            args[1] !== null &&
+            (args[1] as Record<string, unknown>).event ===
+              "payment_reconciliation_required",
+        );
+        expect(overflowLog).toBeDefined();
+        expect(overflowLog?.[1]).toMatchObject({
+          event: "payment_reconciliation_required",
+          paymentId: payment3?.id,
+          holdId: hold3Id,
+          provider: "test-gateway",
+          providerReference: "test_log_overflow_capture",
+          amountCents: hold3Res.body.data.hold.quotedFareCents,
+          currency: "USD",
+          reason: "CHECKOUT_REFERENCE_EXHAUSTED",
+          metadataPersisted: true,
+        });
+
+        const allSerializedLogs = JSON.stringify(errorSpy.mock.calls);
+        expect(allSerializedLogs).not.toContain(secretToken);
+        expect(allSerializedLogs).not.toContain("4242");
+        expect(allSerializedLogs).not.toContain(personalUserA.email);
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
+
+    it("serializes Stage-3 finalization on vehicle_classes FOR UPDATE and re-evaluates expiry after the class lock to prevent single-unit oversell", async () => {
+      const gated = createGatedGateway();
+      const app = createCustomBookingApp({ paymentGateway: gated.gateway });
+
+      const holdARes = await createHoldViaApi(
+        app,
+        {
+          vehicleClassId: singleUnitClassId,
+          vehicleModelId: singleUnitModelId,
+        },
+        personalUserA.cookie,
+      );
+      expect(holdARes.status).toBe(201);
+      const holdAId = holdARes.body.data.hold.id as string;
+      const holdAExpiresAtMs = Date.parse(
+        holdARes.body.data.hold.expiresAt as string,
+      );
+
+      const checkoutPromise = request(app)
+        .post("/api/v1/booking/payments")
+        .set("Cookie", personalUserA.cookie)
+        .set("Idempotency-Key", `${TEST_IDEMPOTENCY_PREFIX}stage3-class-lock`)
+        .send({ holdId: holdAId })
+        .then((res) => res);
+
+      await gated.entered;
+
+      const classLocked = createDeferred<void>();
+      const releaseClassLock = createDeferred<void>();
+      let blockerTxId: string | null = null;
+
+      // Hold the vehicle_classes row lock (simulating a concurrent createHold)
+      // while releasing Stage 3 so Stage 3 blocks on vehicle_classes FOR UPDATE.
+      const blockerTx = prisma.$transaction(
+        async (tx) => {
+          const txRows = await tx.$queryRaw<Array<{ txid: string }>>`
+            SELECT pg_current_xact_id()::text AS txid
+          `;
+          blockerTxId = txRows[0]?.txid ?? null;
+          await tx.$queryRaw<Array<{ id: string }>>`
+            SELECT id FROM vehicle_classes WHERE id = ${singleUnitClassId}::uuid FOR UPDATE
+          `;
+          classLocked.resolve();
+          await releaseClassLock.promise;
+        },
+        { maxWait: 5000, timeout: 10000 },
+      );
+
+      try {
+        await classLocked.promise;
+        gated.release();
+
+        // Wait deterministically until Stage 3 is blocked on blockerTx's row lock.
+        const deadline = Date.now() + 2000;
+        while (Date.now() < deadline && blockerTxId !== null) {
+          const waitingRows = await prisma.$queryRaw<
+            Array<{ waiting: number }>
+          >`
+            SELECT COUNT(*)::int AS waiting
+            FROM pg_locks
+            WHERE granted = false
+              AND locktype = 'transactionid'
+              AND transactionid::text = ${blockerTxId}
+          `;
+          if ((waitingRows[0]?.waiting ?? 0) > 0) {
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+
+        // Advance clock past holdA expiry while Stage 3 is waiting on vehicle_classes.
+        currentNowMs = holdAExpiresAtMs + 1000;
+      } finally {
+        releaseClassLock.resolve();
+        await blockerTx;
+      }
+
+      const checkoutRes = await checkoutPromise;
+      expect(checkoutRes.status).toBe(410);
+      expect(checkoutRes.body.data.code).toBe("HOLD_EXPIRED");
+
+      // Because Stage 3 refused to confirm past expiry after acquiring the class
+      // lock, personalUserB can cleanly claim the single unit with zero oversell.
+      const holdBRes = await createHoldViaApi(
+        app,
+        {
+          vehicleClassId: singleUnitClassId,
+          vehicleModelId: singleUnitModelId,
+          contactEmail: personalUserB.email,
+        },
+        personalUserB.cookie,
+      );
+      expect(holdBRes.status).toBe(201);
+
+      const [activeTrips, activeHolds] = await Promise.all([
+        prisma.trip.count({
+          where: {
+            vehicleClassId: singleUnitClassId,
+            status: { in: ["booked", "inProgress"] },
+          },
+        }),
+        prisma.bookingHold.count({
+          where: {
+            vehicleClassId: singleUnitClassId,
+            status: "active",
+            expiresAt: { gt: new Date(currentNowMs) },
+          },
+        }),
+      ]);
+      expect(activeTrips).toBe(0);
+      expect(activeHolds).toBe(1);
+    });
+
     it("validates Idempotency-Key replay payloads with a stored request fingerprint and falls back safely for legacy null rows", async () => {
       const holdRes = await createHoldViaApi(testApp, {}, personalUserA.cookie);
       const holdId = holdRes.body.data.hold.id as string;
@@ -2064,6 +2464,168 @@ describe("BE-004 Expiring Holds & Atomic Prepaid Checkout", () => {
       });
       expect(legacyMismatch.status).toBe(409);
       expect(legacyMismatch.body.data.code).toBe("IDEMPOTENCY_CONFLICT");
+    });
+
+    it("returns a uniform 409 IDEMPOTENCY_CONFLICT message for cross-actor replays regardless of whether holdId matches", async () => {
+      const holdARes = await createHoldViaApi(
+        testApp,
+        { vehicleModelId: "mercedes-e-class" },
+        personalUserA.cookie,
+      );
+      const holdBRes = await createHoldViaApi(
+        testApp,
+        { vehicleModelId: "bmw-5-series" },
+        personalUserB.cookie,
+      );
+      expect(holdARes.status).toBe(201);
+      expect(holdBRes.status).toBe(201);
+      const holdAId = holdARes.body.data.hold.id as string;
+      const holdBId = holdBRes.body.data.hold.id as string;
+      const key = `${TEST_IDEMPOTENCY_PREFIX}uniform-oracle`;
+
+      const ownerCheckout = await checkoutViaApi(testApp, holdAId, key, {
+        cookie: personalUserA.cookie,
+      });
+      expect(ownerCheckout.status).toBe(201);
+
+      const attackerSameHold = await checkoutViaApi(testApp, holdAId, key, {
+        cookie: personalUserB.cookie,
+      });
+      const attackerDifferentHold = await checkoutViaApi(
+        testApp,
+        holdBId,
+        key,
+        { cookie: personalUserB.cookie },
+      );
+
+      expect(attackerSameHold.status).toBe(409);
+      expect(attackerDifferentHold.status).toBe(409);
+      expect(attackerSameHold.body).toEqual(attackerDifferentHold.body);
+      expect(attackerSameHold.body.data.code).toBe("IDEMPOTENCY_CONFLICT");
+    });
+
+    it("rejects mismatched replay payloads with 409 IDEMPOTENCY_CONFLICT for failed, cancelled, and in-flight pending payments", async () => {
+      const holdRes = await createHoldViaApi(testApp, {}, personalUserA.cookie);
+      expect(holdRes.status).toBe(201);
+      const holdId = holdRes.body.data.hold.id as string;
+
+      // 1. Failed payment fingerprint mismatch
+      const failedKey = `${TEST_IDEMPOTENCY_PREFIX}fp-failed`;
+      const failedOriginal = await checkoutViaApi(testApp, holdId, failedKey, {
+        cookie: personalUserA.cookie,
+        body: {
+          paymentMethod: { type: "card", brand: "visa", last4: "4242" },
+          simulateOutcome: "failure",
+        },
+      });
+      expect(failedOriginal.status).toBe(402);
+
+      const failedIdenticalReplay = await checkoutViaApi(
+        testApp,
+        holdId,
+        failedKey,
+        {
+          cookie: personalUserA.cookie,
+          body: {
+            paymentMethod: { type: "card", brand: "visa", last4: "4242" },
+            simulateOutcome: "failure",
+          },
+        },
+      );
+      expect(failedIdenticalReplay.status).toBe(402);
+
+      const failedMismatch = await checkoutViaApi(testApp, holdId, failedKey, {
+        cookie: personalUserA.cookie,
+        body: {
+          paymentMethod: { type: "card", brand: "mastercard", last4: "5555" },
+          simulateOutcome: "failure",
+        },
+      });
+      expect(failedMismatch.status).toBe(409);
+      expect(failedMismatch.body.data.code).toBe("IDEMPOTENCY_CONFLICT");
+
+      // 2. Cancelled payment fingerprint mismatch
+      const cancelledKey = `${TEST_IDEMPOTENCY_PREFIX}fp-cancelled`;
+      const cancelledOriginal = await checkoutViaApi(
+        testApp,
+        holdId,
+        cancelledKey,
+        {
+          cookie: personalUserA.cookie,
+          body: {
+            paymentMethod: { type: "card", brand: "visa", last4: "4242" },
+            simulateOutcome: "cancellation",
+          },
+        },
+      );
+      expect(cancelledOriginal.status).toBe(409);
+      expect(cancelledOriginal.body.data.code).toBe("PAYMENT_CANCELLED");
+
+      const cancelledMismatch = await checkoutViaApi(
+        testApp,
+        holdId,
+        cancelledKey,
+        {
+          cookie: personalUserA.cookie,
+          body: {
+            paymentMethod: { type: "card", brand: "amex", last4: "3782" },
+            simulateOutcome: "cancellation",
+          },
+        },
+      );
+      expect(cancelledMismatch.status).toBe(409);
+      expect(cancelledMismatch.body.data.code).toBe("IDEMPOTENCY_CONFLICT");
+
+      // 3. In-flight pending payment fingerprint mismatch
+      const gated = createGatedGateway();
+      const gatedApp = createCustomBookingApp({
+        paymentGateway: gated.gateway,
+      });
+      const pendingKey = `${TEST_IDEMPOTENCY_PREFIX}fp-pending`;
+      const inFlightPromise = request(gatedApp)
+        .post("/api/v1/booking/payments")
+        .set("Cookie", personalUserA.cookie)
+        .set("Idempotency-Key", pendingKey)
+        .send({
+          holdId,
+          paymentMethod: { type: "card", brand: "visa", last4: "4242" },
+        })
+        .then((res) => res);
+
+      await gated.entered;
+
+      const pendingMismatch = await checkoutViaApi(
+        gatedApp,
+        holdId,
+        pendingKey,
+        {
+          cookie: personalUserA.cookie,
+          body: {
+            paymentMethod: { type: "card", brand: "mastercard", last4: "5555" },
+          },
+        },
+      );
+      expect(pendingMismatch.status).toBe(409);
+      expect(pendingMismatch.body.data.code).toBe("IDEMPOTENCY_CONFLICT");
+
+      const pendingIdentical = await checkoutViaApi(
+        gatedApp,
+        holdId,
+        pendingKey,
+        {
+          cookie: personalUserA.cookie,
+          body: {
+            paymentMethod: { type: "card", brand: "visa", last4: "4242" },
+          },
+        },
+      );
+      expect(pendingIdentical.status).toBe(409);
+      expect(pendingIdentical.body.data.code).toBe("PAYMENT_IN_PROGRESS");
+
+      gated.release();
+      const completed = await inFlightPromise;
+      expect(completed.status).toBe(201);
+      expect(gated.calls).toHaveLength(1);
     });
 
     it("enforces the one-pending-payment-per-hold unique index and maps P2002 races to PAYMENT_IN_PROGRESS and IDEMPOTENCY_CONFLICT", async () => {
@@ -2321,6 +2883,37 @@ describe("BE-004 Expiring Holds & Atomic Prepaid Checkout", () => {
       );
       expect(thirdUserHold.status).toBe(429);
       expect(thirdUserHold.body.data.code).toBe("TOO_MANY_ACTIVE_HOLDS");
+    });
+
+    it("enforces maxActiveHoldsPerActor atomically across 5 concurrent createHold requests via per-actor advisory locking", async () => {
+      const cappedApp = createCustomBookingApp({
+        maxActiveHoldsPerActor: 2,
+      });
+
+      const responses = await Promise.all(
+        [0, 1, 2, 3, 4].map((index) =>
+          createHoldViaApi(
+            cappedApp,
+            {
+              scheduledAt: `2028-07-${String(20 + index).padStart(2, "0")}T12:00:00.000Z`,
+              contactEmail: `concurrent-cap-${index}${TEST_EMAIL_DOMAIN}`,
+            },
+            personalUserA.cookie,
+          ),
+        ),
+      );
+
+      const statuses = responses.map((res) => res.status).sort((a, b) => a - b);
+      expect(statuses).toEqual([201, 201, 429, 429, 429]);
+
+      for (const res of responses.filter((item) => item.status === 429)) {
+        expect(res.body.data.code).toBe("TOO_MANY_ACTIVE_HOLDS");
+      }
+
+      const activeHoldsCount = await prisma.bookingHold.count({
+        where: { userId: personalUserA.id, status: "active" },
+      });
+      expect(activeHoldsCount).toBe(2);
     });
   });
 

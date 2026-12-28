@@ -575,6 +575,60 @@ async function lockBookingHoldRow(
   `;
 }
 
+async function lockVehicleClassRow(
+  tx: Prisma.TransactionClient,
+  vehicleClassId: string,
+): Promise<void> {
+  await tx.$queryRaw<Array<{ id: string }>>`
+    SELECT id FROM vehicle_classes WHERE id = ${vehicleClassId}::uuid FOR UPDATE
+  `;
+}
+
+function logPaymentReconciliationRequired(details: {
+  paymentId: string;
+  holdId: string;
+  provider: string;
+  providerReference: string;
+  amountCents: number;
+  currency: string;
+  reason: string;
+  metadataPersisted: boolean;
+}): void {
+  console.error("Payment reconciliation required", {
+    event: "payment_reconciliation_required",
+    timestamp: new Date().toISOString(),
+    paymentId: details.paymentId,
+    holdId: details.holdId,
+    provider: details.provider,
+    providerReference: details.providerReference,
+    amountCents: details.amountCents,
+    currency: details.currency,
+    reason: details.reason,
+    metadataPersisted: details.metadataPersisted,
+  });
+}
+
+function logPaymentGatewayError(details: {
+  paymentId: string;
+  holdId: string;
+  error: unknown;
+}): void {
+  const errorName =
+    details.error instanceof Error ? details.error.name : "UnknownError";
+  const errorMessage =
+    details.error instanceof Error
+      ? details.error.message
+      : "Unknown payment gateway failure";
+  console.error("Payment gateway error", {
+    event: "payment_gateway_error",
+    timestamp: new Date().toISOString(),
+    paymentId: details.paymentId,
+    holdId: details.holdId,
+    errorName,
+    errorMessage,
+  });
+}
+
 async function incrementReferenceCounter(
   tx: Prisma.TransactionClient,
   scope: string,
@@ -749,18 +803,13 @@ function evaluateExistingPayment(
   jwtSecret: string,
   requestFingerprint: string,
 ): CheckoutTxOutcome {
-  if (existingPayment.bookingHoldId !== input.holdId) {
-    throw createIdempotencyConflictError(
-      "Idempotency-Key was already used for a different booking hold",
-    );
-  }
-
   if (
     !existingPayment.bookingHold ||
-    !isSameHoldOwner(existingPayment.bookingHold, actor, jwtSecret)
+    !isSameHoldOwner(existingPayment.bookingHold, actor, jwtSecret) ||
+    existingPayment.bookingHoldId !== input.holdId
   ) {
     throw createIdempotencyConflictError(
-      "Idempotency-Key belongs to a different caller",
+      "Idempotency-Key was already used for a different checkout request",
     );
   }
 
@@ -998,9 +1047,7 @@ export function createBookingCheckoutService(
       }
 
       // Serialize hold creation per vehicle class so concurrent requests cannot oversell the last unit.
-      await tx.$queryRaw<Array<{ id: string }>>`
-        SELECT id FROM vehicle_classes WHERE id = ${targetClass.id}::uuid FOR UPDATE
-      `;
+      await lockVehicleClassRow(tx, targetClass.id);
 
       // Capture the authoritative timestamp only after acquiring the locks above.
       const now = getNow();
@@ -1079,6 +1126,7 @@ export function createBookingCheckoutService(
           flightNumber,
           status: "active",
           expiresAt,
+          createdAt: now,
         },
         select: BOOKING_HOLD_BASE_SELECT,
       });
@@ -1317,10 +1365,15 @@ export function createBookingCheckoutService(
             }
           }
 
+          const maxGraceExpiresAtMs =
+            hold.createdAt.getTime() + holdTtlMs + IN_FLIGHT_HOLD_GRACE_MS;
           const graceExpiresAt = new Date(
             Math.max(
               hold.expiresAt.getTime(),
-              now.getTime() + IN_FLIGHT_HOLD_GRACE_MS,
+              Math.min(
+                maxGraceExpiresAtMs,
+                now.getTime() + IN_FLIGHT_HOLD_GRACE_MS,
+              ),
             ),
           );
 
@@ -1380,7 +1433,12 @@ export function createBookingCheckoutService(
         paymentMethod: input.paymentMethod,
         simulateOutcome: input.simulateOutcome,
       });
-    } catch {
+    } catch (err) {
+      logPaymentGatewayError({
+        paymentId: stage1.pendingPaymentId,
+        holdId: input.holdId,
+        error: err,
+      });
       // Ambiguous capture outcome: keep the pending payment row so retries
       // return 409 PAYMENT_IN_PROGRESS instead of charging again.
       throw new AppError({
@@ -1423,15 +1481,15 @@ export function createBookingCheckoutService(
       );
     }
 
-    // Stage 3 — short transaction: lock the hold, then the reference counters in
-    // strict order (hold -> trip:YYYYMMDD -> receipt:YYYYMM), consume the hold,
-    // finalize the pending payment, and create trip + receipt atomically.
+    // Stage 3 — short transaction: lock the hold, then vehicle_classes, then
+    // the reference counters in strict acyclic order (hold -> vehicle_class ->
+    // trip:YYYYMMDD -> receipt:YYYYMM), consume the hold, finalize the pending
+    // payment, and create trip + receipt atomically.
     let txOutcome: CheckoutTxOutcome;
     try {
       txOutcome = await prisma.$transaction(
         async (tx): Promise<CheckoutTxOutcome> => {
           await lockBookingHoldRow(tx, input.holdId);
-          const now = getNow();
 
           const hold = await tx.bookingHold.findUnique({
             where: { id: input.holdId },
@@ -1440,6 +1498,9 @@ export function createBookingCheckoutService(
           if (!hold || !isSameHoldOwner(hold, actor, jwtSecret)) {
             throw createHoldNotFoundError();
           }
+
+          await lockVehicleClassRow(tx, hold.vehicleClassId);
+          const now = getNow();
 
           const pendingPayment = await tx.payment.findUnique({
             where: { id: stage1.pendingPaymentId },
@@ -1689,18 +1750,53 @@ export function createBookingCheckoutService(
       // Finalization failed after a successful capture: persist the provider
       // reference on the still-pending payment for reconciliation/refund and
       // never invoke charge() again for this attempt.
+      let metadataPersisted: boolean;
       try {
-        await prisma.payment.updateMany({
+        const updated = await prisma.payment.updateMany({
           where: { id: stage1.pendingPaymentId, status: "pending" },
           data: {
             provider: chargeResult.provider,
             providerReference: chargeResult.providerReference,
           },
         });
+        metadataPersisted = updated.count > 0;
       } catch {
         // Best-effort metadata update; the pending row already blocks re-charging.
+        metadataPersisted = false;
       }
+
+      const reason =
+        err instanceof AppError
+          ? err.code
+          : (getPrismaErrorCode(err) ??
+            (err instanceof Error ? err.name : "STAGE3_FINALIZATION_ERROR"));
+      logPaymentReconciliationRequired({
+        paymentId: stage1.pendingPaymentId,
+        holdId: input.holdId,
+        provider: chargeResult.provider,
+        providerReference: chargeResult.providerReference,
+        amountCents: stage1.amountCents,
+        currency: stage1.currency,
+        reason,
+        metadataPersisted,
+      });
       throw err;
+    }
+
+    if (txOutcome.outcome === "expired" || txOutcome.outcome === "released") {
+      logPaymentReconciliationRequired({
+        paymentId: stage1.pendingPaymentId,
+        holdId: input.holdId,
+        provider: chargeResult.provider,
+        providerReference: chargeResult.providerReference,
+        amountCents: stage1.amountCents,
+        currency: stage1.currency,
+        reason:
+          txOutcome.outcome === "released"
+            ? "hold_released_during_capture"
+            : "hold_expired_during_capture",
+        metadataPersisted: true,
+      });
     }
 
     return finalizeCheckoutOutcome(txOutcome);
