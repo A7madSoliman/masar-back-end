@@ -98,3 +98,19 @@ export function verifyOtpCodeHash(
   }
   return crypto.timingSafeEqual(computedBuffer, expectedBuffer);
 }
+
+export interface CorporateInviteTokenHashInput {
+  email: string;
+  token: string;
+  pepper?: string;
+}
+
+export function hashCorporateInviteToken(
+  input: CorporateInviteTokenHashInput,
+): string {
+  const pepper = input.pepper ?? env.OTP_PEPPER;
+  const normalizedEmail = input.email.trim().toLowerCase();
+  const normalizedToken = input.token.trim().toLowerCase();
+  const message = `corporate_invite:${normalizedEmail}:${normalizedToken}`;
+  return crypto.createHmac("sha256", pepper).update(message).digest("hex");
+}

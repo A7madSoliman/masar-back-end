@@ -232,3 +232,47 @@ export function createBookingPaymentRateLimiter(
       overrides.message ?? "Too many payment attempts. Please try again later.",
   });
 }
+
+export function createCorporateInviteRateLimiter(
+  enabled: boolean,
+  overrides: RateLimiterOverrides = {},
+): RequestHandler {
+  return createRateLimiter({
+    enabled,
+    windowMs: overrides.windowMs ?? DEFAULT_WINDOW_MS,
+    limit: overrides.limit ?? 20,
+    message:
+      overrides.message ??
+      "Too many corporate invitation requests. Please try again later.",
+  });
+}
+
+export function createCorporateInviteAcceptRateLimiter(
+  enabled: boolean,
+  overrides: RateLimiterOverrides = {},
+): RequestHandler {
+  return createRateLimiter({
+    enabled,
+    windowMs: overrides.windowMs ?? DEFAULT_WINDOW_MS,
+    limit: overrides.limit ?? 15,
+    message:
+      overrides.message ??
+      "Too many invitation acceptance attempts. Please try again later.",
+  });
+}
+
+export function createCorporateInviteAcceptAccountRateLimiter(
+  enabled: boolean,
+  overrides: RateLimiterOverrides = {},
+): RequestHandler {
+  return createAccountRateLimiter({
+    enabled,
+    scope: "corporate-invite-accept",
+    keySource: "authUser",
+    windowMs: overrides.windowMs ?? DEFAULT_WINDOW_MS,
+    limit: overrides.limit ?? 10,
+    message:
+      overrides.message ??
+      "Too many invitation acceptance attempts. Please try again later.",
+  });
+}

@@ -265,9 +265,45 @@ async function activatePendingInvitations(
   normalizedEmail: string,
   now: Date,
 ): Promise<void> {
+  const pendingRows = await tx.$queryRaw<
+    Array<{ id: string; organization_id: string }>
+  >`
+    SELECT id, organization_id
+    FROM organization_members
+    WHERE invited_email = ${normalizedEmail}
+      AND status = 'pending'
+      AND user_id IS NULL
+    ORDER BY id ASC
+    FOR UPDATE
+  `;
+
+  if (pendingRows.length === 0) {
+    return;
+  }
+
+  const orgIds = [...new Set(pendingRows.map((row) => row.organization_id))];
+  const existingUserMemberships = await tx.organizationMember.findMany({
+    where: {
+      userId,
+      organizationId: { in: orgIds },
+    },
+    select: { organizationId: true },
+  });
+  const alreadyLinkedOrgs = new Set(
+    existingUserMemberships.map((row) => row.organizationId),
+  );
+
+  const eligibleIds = pendingRows
+    .filter((row) => !alreadyLinkedOrgs.has(row.organization_id))
+    .map((row) => row.id);
+
+  if (eligibleIds.length === 0) {
+    return;
+  }
+
   await tx.organizationMember.updateMany({
     where: {
-      invitedEmail: normalizedEmail,
+      id: { in: eligibleIds },
       status: "pending",
       userId: null,
     },
@@ -276,6 +312,15 @@ async function activatePendingInvitations(
       status: "active",
       joinedAt: now,
     },
+  });
+
+  await tx.verificationToken.updateMany({
+    where: {
+      organizationMemberId: { in: eligibleIds },
+      purpose: "corporate_invite",
+      consumedAt: null,
+    },
+    data: { consumedAt: now },
   });
 }
 

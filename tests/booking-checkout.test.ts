@@ -341,7 +341,7 @@ async function seedTestFixtures(): Promise<void> {
       },
       {
         organizationId: corpOrgAId,
-        userId: corpPendingMember.id,
+        userId: null,
         invitedEmail: corpPendingMember.email,
         displayName: "Salma Pending",
         role: "employee",

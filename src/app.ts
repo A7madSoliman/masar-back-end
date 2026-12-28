@@ -14,9 +14,13 @@ import {
 import { createAccountRouter } from "./routes/account.routes.js";
 import { createAuthRouter } from "./routes/auth.routes.js";
 import { createBookingRouter } from "./routes/booking.routes.js";
+import { createCorporateRouter } from "./routes/corporate.routes.js";
 import { healthRouter } from "./routes/health.routes.js";
 import type { GoogleIdTokenVerifier } from "./services/auth.service.js";
-import type { OtpDispatcher } from "./services/notification.service.js";
+import type {
+  CorporateInviteDispatcher,
+  OtpDispatcher,
+} from "./services/notification.service.js";
 import type { PaymentGateway } from "./services/payment-gateway.service.js";
 
 export interface CreateAppOptions {
@@ -34,6 +38,9 @@ export interface CreateAppOptions {
     accountOtpLimit?: number;
     bookingHoldLimit?: number;
     bookingPaymentLimit?: number;
+    corporateInviteLimit?: number;
+    corporateInviteAcceptLimit?: number;
+    corporateInviteAcceptAccountLimit?: number;
   };
   auth?: {
     cookieName?: string;
@@ -51,6 +58,12 @@ export interface CreateAppOptions {
     maxActiveHoldsPerActor?: number;
     paymentGateway?: PaymentGateway;
     allowPaymentSimulation?: boolean;
+  };
+  corporate?: {
+    now?: () => Date;
+    inviteTtlMs?: number;
+    inviteResendCooldownMs?: number;
+    inviteDispatcher?: CorporateInviteDispatcher;
   };
   registerExtraRoutes?: (app: Express) => void;
 }
@@ -154,6 +167,26 @@ export function createApp(options: CreateAppOptions = {}): Express {
       cookieName: options.auth?.cookieName,
       jwtSecret: options.auth?.jwtSecret,
       jwtExpiresIn: options.auth?.jwtExpiresIn,
+    }),
+  );
+
+  app.use(
+    "/api/v1/corporate",
+    createCorporateRouter({
+      nodeEnv,
+      enableRateLimit: shouldEnableRateLimit,
+      rateLimitWindowMs: options.rateLimit?.windowMs,
+      corporateInviteLimit: options.rateLimit?.corporateInviteLimit,
+      corporateInviteAcceptLimit: options.rateLimit?.corporateInviteAcceptLimit,
+      corporateInviteAcceptAccountLimit:
+        options.rateLimit?.corporateInviteAcceptAccountLimit,
+      cookieName: options.auth?.cookieName,
+      jwtSecret: options.auth?.jwtSecret,
+      otpPepper: options.auth?.otpPepper,
+      now: options.corporate?.now,
+      inviteTtlMs: options.corporate?.inviteTtlMs,
+      inviteResendCooldownMs: options.corporate?.inviteResendCooldownMs,
+      inviteDispatcher: options.corporate?.inviteDispatcher,
     }),
   );
 
