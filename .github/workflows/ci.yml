@@ -93,7 +93,7 @@ jobs:
       - name: Verify seed refuses production
         run: |
           set +e
-          OUTPUT=$(NODE_ENV=production DATABASE_URL="" SEED_DEV_PASSWORD=CiOnlyStrongPassword123! pnpm db:seed 2>&1)
+          OUTPUT=$(NODE_ENV=production DATABASE_URL="postgresql://invalid:invalid@127.0.0.1:1/unused" SEED_DEV_PASSWORD=CiOnlyStrongPassword123! pnpm db:seed 2>&1)
           STATUS=$?
           set -e
           echo "$OUTPUT"
