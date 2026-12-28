@@ -1662,4 +1662,277 @@ describe("BE-002 Single Identity Authentication & Session Security", () => {
       errorSpy.mockRestore();
     }
   });
+
+  it("normalizes whitespace-padded >320-char emails into the same canonical per-account rate-limit bucket", async () => {
+    const paddedLimitApp = createApp({
+      nodeEnv: "test",
+      frontendOrigin: "http://localhost:3000",
+      trustProxy: 1,
+      enableRateLimit: true,
+      rateLimit: {
+        windowMs: 60_000,
+        baselineLimit: 100,
+        authMutationLimit: 50,
+        accountAuthMutationLimit: 2,
+      },
+      auth: {
+        otpDispatcher: () => {},
+      },
+    });
+
+    const canonicalEmail = "padded.bucket@auth-test.example";
+    const paddedEmail = `${" ".repeat(350)}${canonicalEmail.toUpperCase()}${" ".repeat(40)}`;
+    expect(paddedEmail.length).toBeGreaterThan(320);
+
+    const first = await request(paddedLimitApp)
+      .post("/api/v1/auth/login")
+      .set("X-Forwarded-For", "203.0.113.201")
+      .send({ email: canonicalEmail, password: "WrongPassword123" });
+    expect(first.status).toBe(401);
+
+    const second = await request(paddedLimitApp)
+      .post("/api/v1/auth/login")
+      .set("X-Forwarded-For", "203.0.113.202")
+      .send({ email: paddedEmail, password: "WrongPassword123" });
+    expect(second.status).toBe(401);
+
+    const third = await request(paddedLimitApp)
+      .post("/api/v1/auth/login")
+      .set("X-Forwarded-For", "203.0.113.203")
+      .send({ email: paddedEmail, password: "WrongPassword123" });
+    expect(third.status).toBe(429);
+    expect(third.body.data.code).toBe("RATE_LIMIT_EXCEEDED");
+  });
+
+  it("avoids user/token lock-order deadlocks on concurrent resend+verify and forgot+reset and maps P2034/40P01 to 409", async () => {
+    // 1. Concurrent resend + verify-email must never deadlock (500).
+    const verifyAgent = request.agent(testApp);
+    const signupRes = await verifyAgent.post("/api/v1/auth/signup").send({
+      fullName: "Lock Order User",
+      email: "lock.order@auth-test.example",
+      password: "StrongPassword123",
+    });
+    expect(signupRes.status).toBe(201);
+    const verifyCode = getLatestOtp(
+      "lock.order@auth-test.example",
+      "email_verification",
+    );
+
+    const [resendRes, verifyRes] = await Promise.all([
+      verifyAgent.post("/api/v1/auth/verify-email/resend"),
+      verifyAgent.post("/api/v1/auth/verify-email").send({ code: verifyCode }),
+    ]);
+    expect(resendRes.status).not.toBe(500);
+    expect(verifyRes.status).not.toBe(500);
+    expect([200, 400, 409, 429]).toContain(resendRes.status);
+    expect([200, 400, 409, 429]).toContain(verifyRes.status);
+
+    // 2. Concurrent forgot-password + reset-password must never deadlock (500).
+    const forgotSetup = await request(testApp)
+      .post("/api/v1/auth/forgot-password")
+      .send({ email: "lock.order@auth-test.example" });
+    expect(forgotSetup.status).toBe(200);
+    const resetCode = getLatestOtp(
+      "lock.order@auth-test.example",
+      "password_reset",
+    );
+
+    const [forgotRace, resetRace] = await Promise.all([
+      request(testApp)
+        .post("/api/v1/auth/forgot-password")
+        .send({ email: "lock.order@auth-test.example" }),
+      request(testApp).post("/api/v1/auth/reset-password").send({
+        email: "lock.order@auth-test.example",
+        code: resetCode,
+        newPassword: "UpdatedPassword123",
+      }),
+    ]);
+    expect(forgotRace.status).toBe(200);
+    expect(resetRace.status).not.toBe(500);
+    expect([200, 400, 409]).toContain(resetRace.status);
+
+    // 3. Error middleware maps Prisma P2034 and PostgreSQL 40P01 to retryable 409 CONCURRENT_CONFLICT.
+    const conflictApp = createApp({
+      nodeEnv: "production",
+      frontendOrigin: "https://masar.example",
+      enableRateLimit: false,
+      registerExtraRoutes: (app) => {
+        app.get("/__test/p2034", () => {
+          const err = new Error("Transaction write conflict") as Error & {
+            code: string;
+          };
+          err.code = "P2034";
+          throw err;
+        });
+        app.get("/__test/deadlock", () => {
+          const err = new Error("deadlock detected") as Error & {
+            code: string;
+          };
+          err.code = "40P01";
+          throw err;
+        });
+      },
+    });
+
+    const p2034Res = await request(conflictApp).get("/__test/p2034");
+    expect(p2034Res.status).toBe(409);
+    expect(p2034Res.body).toEqual({
+      status: "fail",
+      data: {
+        code: "CONCURRENT_CONFLICT",
+        message: "Request conflicted with a concurrent update. Please retry.",
+      },
+    });
+
+    const deadlockRes = await request(conflictApp).get("/__test/deadlock");
+    expect(deadlockRes.status).toBe(409);
+    expect(deadlockRes.body.data.code).toBe("CONCURRENT_CONFLICT");
+  });
+
+  it("rejects placeholder/low-entropy OTP_PEPPER in production and trust-all or oversized TRUST_PROXY settings", () => {
+    const baseProdEnv = {
+      NODE_ENV: "production",
+      PORT: "4000",
+      DATABASE_URL: "postgresql://postgres:postgres@localhost:5432/masar",
+      FRONTEND_ORIGIN: "https://masar.example",
+      JWT_SECRET: "prod-jwt-secret-that-is-at-least-32-characters",
+    };
+
+    const invalidProductionPeppers = [
+      "replace-with-at-least-32-random-otp-pepper-characters",
+      "REPLACE-WITH-MY-CUSTOM-SECRET-VALUE-1234567890",
+      "masar-dev-test-only-otp-pepper-replace-in-production-32b",
+      "a".repeat(40),
+    ];
+
+    for (const pepper of invalidProductionPeppers) {
+      expect(
+        envSchema.safeParse({
+          ...baseProdEnv,
+          OTP_PEPPER: pepper,
+        }).success,
+      ).toBe(false);
+    }
+
+    expect(() => parseTrustProxyValue("0.0.0.0/0")).toThrow();
+    expect(() => parseTrustProxyValue("::/0")).toThrow();
+    expect(() => parseTrustProxyValue("loopback, 0.0.0.0/0")).toThrow();
+    expect(() => parseTrustProxyValue("11")).toThrow();
+    expect(() => parseTrustProxyValue("999")).toThrow();
+    expect(() => parseTrustProxyValue("999999999999999999999")).toThrow();
+    expect(() => parseTrustProxyValue(11)).toThrow();
+    expect(parseTrustProxyValue("10")).toBe(10);
+    expect(parseTrustProxyValue("::1/128")).toBe("::1/128");
+  });
+
+  it("handles concurrent first-time Google OAuth logins cleanly and rejects non-JSON 200 tokeninfo bodies with 401", async () => {
+    const clientId = "test-google-client-id.apps.googleusercontent.com";
+
+    // 1. Two concurrent first-time Google OAuth logins for the same new user both return 200 with same user ID.
+    const concurrentGoogleApp = createApp({
+      nodeEnv: "test",
+      frontendOrigin: "http://localhost:3000",
+      enableRateLimit: false,
+      auth: {
+        googleClientId: clientId,
+        verifyGoogleIdToken: async () => ({
+          sub: "google-sub-concurrent-first-time",
+          email: "concurrent.google@auth-test.example",
+          fullName: "Concurrent Google User",
+          emailVerified: true,
+        }),
+      },
+    });
+
+    const [firstGoogleRes, secondGoogleRes] = await Promise.all([
+      request(concurrentGoogleApp)
+        .post("/api/v1/auth/google")
+        .send({ idToken: "first-time-token" }),
+      request(concurrentGoogleApp)
+        .post("/api/v1/auth/google")
+        .send({ idToken: "first-time-token" }),
+    ]);
+
+    expect(firstGoogleRes.status).toBe(200);
+    expect(secondGoogleRes.status).toBe(200);
+    expect(firstGoogleRes.body.data.user.id).toBe(
+      secondGoogleRes.body.data.user.id,
+    );
+
+    // 2. Malformed non-JSON or null 200 responses from tokeninfo map to 401 INVALID_GOOGLE_TOKEN.
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = vi.fn(
+        async () =>
+          new Response("<html>not json</html>", {
+            status: 200,
+            headers: { "Content-Type": "text/html" },
+          }),
+      ) as typeof fetch;
+
+      await expect(
+        defaultGoogleIdTokenVerifier("malformed-html-token", clientId),
+      ).rejects.toMatchObject({
+        statusCode: 401,
+        code: "INVALID_GOOGLE_TOKEN",
+      });
+
+      globalThis.fetch = vi.fn(
+        async () =>
+          new Response("null", {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+      ) as typeof fetch;
+
+      await expect(
+        defaultGoogleIdTokenVerifier("null-json-token", clientId),
+      ).rejects.toMatchObject({
+        statusCode: 401,
+        code: "INVALID_GOOGLE_TOKEN",
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("surfaces 5xx on POST /api/v1/auth/logout during unexpected DB errors and does not log 501 fail responses via console.error", async () => {
+    const signupRes = await request(testApp).post("/api/v1/auth/signup").send({
+      fullName: "Logout DB Error User",
+      email: "logout.dberr@auth-test.example",
+      password: "StrongPassword123",
+    });
+    expect(signupRes.status).toBe(201);
+    const cookiePair = extractCookiePair(findAuthCookieHeader(signupRes));
+
+    const findUniqueSpy = vi
+      .spyOn(prisma.user, "findUnique")
+      .mockRejectedValueOnce(new Error("Simulated PostgreSQL outage"));
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const outageLogoutRes = await request(testApp)
+        .post("/api/v1/auth/logout")
+        .set("Cookie", cookiePair);
+      expect(outageLogoutRes.status).toBe(500);
+      expect(outageLogoutRes.body.status).toBe("error");
+      expect(outageLogoutRes.body.code).toBe("INTERNAL_ERROR");
+
+      errorSpy.mockClear();
+      warnSpy.mockClear();
+
+      // Expected 501 GOOGLE_AUTH_NOT_CONFIGURED (jsendStatus: "fail") must not invoke console.error stack logging.
+      const unconfiguredRes = await request(testApp)
+        .post("/api/v1/auth/google")
+        .send({ idToken: "dummy-token" });
+      expect(unconfiguredRes.status).toBe(501);
+      expect(unconfiguredRes.body.data.code).toBe("GOOGLE_AUTH_NOT_CONFIGURED");
+      expect(errorSpy).not.toHaveBeenCalled();
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      findUniqueSpy.mockRestore();
+      errorSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
+  });
 });
