@@ -50,12 +50,14 @@ export function setAuthCookie(
     isProduction?: boolean;
     cookieName?: string;
     expiresIn?: string;
+    persistent?: boolean;
   } = {},
 ): void {
   const isProduction = options.isProduction ?? env.NODE_ENV === "production";
   const cookieName = options.cookieName ?? env.COOKIE_NAME;
+  const persistent = options.persistent ?? true;
   const expiresIn = options.expiresIn ?? env.JWT_EXPIRES_IN;
-  const maxAgeMs = parseDurationToMs(expiresIn);
+  const maxAgeMs = persistent ? parseDurationToMs(expiresIn) : undefined;
 
   res.cookie(
     cookieName,

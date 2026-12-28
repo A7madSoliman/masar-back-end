@@ -69,3 +69,32 @@ export function verifyTokenHash(raw: string, expectedHash: string): boolean {
   }
   return crypto.timingSafeEqual(computedBuffer, expectedBuffer);
 }
+
+export interface OtpHashInput {
+  purpose: string;
+  email: string;
+  code: string;
+  pepper?: string;
+}
+
+export function hashOtpCode(input: OtpHashInput): string {
+  const pepper = input.pepper ?? env.OTP_PEPPER;
+  const normalizedEmail = input.email.trim().toLowerCase();
+  const message = `${input.purpose}:${normalizedEmail}:${input.code}`;
+  return crypto.createHmac("sha256", pepper).update(message).digest("hex");
+}
+
+export function verifyOtpCodeHash(
+  input: OtpHashInput & { expectedHash: string },
+): boolean {
+  if (!/^[0-9a-f]{64}$/i.test(input.expectedHash)) {
+    return false;
+  }
+  const computedHex = hashOtpCode(input);
+  const computedBuffer = Buffer.from(computedHex, "hex");
+  const expectedBuffer = Buffer.from(input.expectedHash, "hex");
+  if (computedBuffer.length !== expectedBuffer.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(computedBuffer, expectedBuffer);
+}

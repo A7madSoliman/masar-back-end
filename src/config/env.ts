@@ -1,4 +1,5 @@
 import dotenv from "dotenv";
+import net from "node:net";
 import path from "node:path";
 import { z } from "zod";
 
@@ -11,36 +12,172 @@ dotenv.config({
   quiet: true,
 });
 
-const envSchema = z.object({
-  NODE_ENV: z
-    .enum(["development", "test", "production"])
-    .default("development"),
-  PORT: z.coerce.number().int().min(1).max(65535).default(4000),
-  DATABASE_URL: z
-    .string()
-    .min(1, "DATABASE_URL is required")
-    .refine(
+const DEV_TEST_DEFAULT_OTP_PEPPER =
+  "masar-dev-test-only-otp-pepper-replace-in-production-32b";
+
+const TRUSTED_PROXY_PRESETS = new Set(["loopback", "linklocal", "uniquelocal"]);
+
+export type TrustProxySetting = false | number | string;
+
+function isValidProxyToken(token: string): boolean {
+  const lowered = token.toLowerCase();
+  if (TRUSTED_PROXY_PRESETS.has(lowered)) {
+    return true;
+  }
+
+  const slashIndex = token.indexOf("/");
+  if (slashIndex === -1) {
+    return net.isIP(token) !== 0;
+  }
+
+  const address = token.slice(0, slashIndex);
+  const prefixText = token.slice(slashIndex + 1);
+  if (!/^\d+$/.test(prefixText)) {
+    return false;
+  }
+
+  const ipVersion = net.isIP(address);
+  if (ipVersion === 0) {
+    return false;
+  }
+
+  const prefix = Number.parseInt(prefixText, 10);
+  return ipVersion === 4
+    ? prefix >= 0 && prefix <= 32
+    : prefix >= 0 && prefix <= 128;
+}
+
+export function parseTrustProxyValue(raw: unknown): TrustProxySetting {
+  if (raw === undefined || raw === null || raw === false) {
+    return false;
+  }
+
+  if (raw === true) {
+    throw new Error(
+      'TRUST_PROXY cannot be true; use "false", a hop count (e.g. "1"), or trusted proxy subnets (e.g. "loopback")',
+    );
+  }
+
+  if (typeof raw === "number") {
+    if (!Number.isInteger(raw) || raw < 0) {
+      throw new Error(
+        "TRUST_PROXY numeric hop count must be a non-negative integer",
+      );
+    }
+    return raw === 0 ? false : raw;
+  }
+
+  if (typeof raw !== "string") {
+    throw new Error("TRUST_PROXY must be a valid trust proxy setting");
+  }
+
+  const trimmed = raw.trim();
+  const lowered = trimmed.toLowerCase();
+  if (trimmed === "" || lowered === "false" || trimmed === "0") {
+    return false;
+  }
+
+  if (lowered === "true") {
+    throw new Error(
+      'TRUST_PROXY cannot be "true"; use "false", a hop count (e.g. "1"), or trusted proxy subnets (e.g. "loopback")',
+    );
+  }
+
+  if (/^[1-9]\d*$/.test(trimmed)) {
+    return Number.parseInt(trimmed, 10);
+  }
+
+  const parts = trimmed
+    .split(",")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+
+  if (parts.length === 0 || !parts.every(isValidProxyToken)) {
+    throw new Error(
+      'TRUST_PROXY must be "false", a hop count (e.g. "1"), or comma-separated trusted proxy tokens/IPs/CIDRs',
+    );
+  }
+
+  return parts
+    .map((part) => {
+      const lower = part.toLowerCase();
+      return TRUSTED_PROXY_PRESETS.has(lower) ? lower : part;
+    })
+    .join(",");
+}
+
+const trustProxySchema = z
+  .unknown()
+  .optional()
+  .transform((value, ctx) => {
+    try {
+      return parseTrustProxyValue(value);
+    } catch (error) {
+      ctx.addIssue({
+        code: "custom",
+        message:
+          error instanceof Error
+            ? error.message
+            : "Invalid TRUST_PROXY configuration",
+      });
+      return z.NEVER;
+    }
+  });
+
+export const envSchema = z
+  .object({
+    NODE_ENV: z
+      .enum(["development", "test", "production"])
+      .default("development"),
+    PORT: z.coerce.number().int().min(1).max(65535).default(4000),
+    DATABASE_URL: z
+      .string()
+      .min(1, "DATABASE_URL is required")
+      .refine(
+        (value) =>
+          value.startsWith("postgresql://") || value.startsWith("postgres://"),
+        "DATABASE_URL must be a PostgreSQL connection string",
+      ),
+    FRONTEND_ORIGIN: z
+      .url("FRONTEND_ORIGIN must be a valid URL")
+      .refine(
+        (value) => value.startsWith("http://") || value.startsWith("https://"),
+        "FRONTEND_ORIGIN must use http or https",
+      ),
+    JWT_SECRET: z
+      .string()
+      .min(32, "JWT_SECRET must be at least 32 characters long"),
+    JWT_EXPIRES_IN: z.string().min(1).default("7d"),
+    COOKIE_NAME: z.string().min(1).default("masar_session"),
+    OTP_PEPPER: z.preprocess(
       (value) =>
-        value.startsWith("postgresql://") || value.startsWith("postgres://"),
-      "DATABASE_URL must be a PostgreSQL connection string",
+        typeof value === "string" && value.trim() === "" ? undefined : value,
+      z
+        .string()
+        .min(32, "OTP_PEPPER must be at least 32 characters long")
+        .optional(),
     ),
-  FRONTEND_ORIGIN: z
-    .url("FRONTEND_ORIGIN must be a valid URL")
-    .refine(
-      (value) => value.startsWith("http://") || value.startsWith("https://"),
-      "FRONTEND_ORIGIN must use http or https",
+    TRUST_PROXY: trustProxySchema,
+    GOOGLE_CLIENT_ID: z.preprocess(
+      (value) =>
+        typeof value === "string" && value.trim() === "" ? undefined : value,
+      z.string().trim().min(1).optional(),
     ),
-  JWT_SECRET: z
-    .string()
-    .min(32, "JWT_SECRET must be at least 32 characters long"),
-  JWT_EXPIRES_IN: z.string().min(1).default("7d"),
-  COOKIE_NAME: z.string().min(1).default("masar_session"),
-  GOOGLE_CLIENT_ID: z.preprocess(
-    (value) =>
-      typeof value === "string" && value.trim() === "" ? undefined : value,
-    z.string().trim().min(1).optional(),
-  ),
-});
+  })
+  .superRefine((data, ctx) => {
+    if (data.NODE_ENV === "production" && !data.OTP_PEPPER) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["OTP_PEPPER"],
+        message:
+          "OTP_PEPPER is required in production and must be at least 32 characters long",
+      });
+    }
+  })
+  .transform((data) => ({
+    ...data,
+    OTP_PEPPER: data.OTP_PEPPER ?? DEV_TEST_DEFAULT_OTP_PEPPER,
+  }));
 
 export type Env = z.infer<typeof envSchema>;
 
