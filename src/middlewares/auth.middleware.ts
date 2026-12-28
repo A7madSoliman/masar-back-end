@@ -94,8 +94,12 @@ export function createOptionalAuthMiddleware(
     try {
       const user = await resolveAuthenticatedUser(rawToken, jwtSecret);
       req.user = user ?? undefined;
-    } catch {
-      req.user = undefined;
+    } catch (err) {
+      if (err instanceof AppError && err.statusCode === 401) {
+        req.user = undefined;
+      } else {
+        throw err;
+      }
     }
 
     next();

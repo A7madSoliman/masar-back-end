@@ -178,12 +178,38 @@ export const defaultGoogleIdTokenVerifier: GoogleIdTokenVerifier = async (
   expectedClientId,
 ) => {
   const url = `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`;
-  let response: Response;
+  let data: Record<string, unknown>;
   try {
-    response = await fetch(url, {
+    const response = await fetch(url, {
       signal: AbortSignal.timeout(GOOGLE_TOKENINFO_TIMEOUT_MS),
     });
-  } catch {
+
+    if (!response.ok) {
+      throw new AppError({
+        statusCode: 401,
+        code: "INVALID_GOOGLE_TOKEN",
+        message: "Invalid Google authentication token",
+      });
+    }
+
+    const parsed: unknown = await response.json();
+    if (
+      typeof parsed !== "object" ||
+      parsed === null ||
+      Array.isArray(parsed)
+    ) {
+      throw new AppError({
+        statusCode: 401,
+        code: "INVALID_GOOGLE_TOKEN",
+        message: "Invalid Google authentication token",
+      });
+    }
+
+    data = parsed as Record<string, unknown>;
+  } catch (err) {
+    if (err instanceof AppError) {
+      throw err;
+    }
     throw new AppError({
       statusCode: 401,
       code: "INVALID_GOOGLE_TOKEN",
@@ -191,15 +217,6 @@ export const defaultGoogleIdTokenVerifier: GoogleIdTokenVerifier = async (
     });
   }
 
-  if (!response.ok) {
-    throw new AppError({
-      statusCode: 401,
-      code: "INVALID_GOOGLE_TOKEN",
-      message: "Invalid Google authentication token",
-    });
-  }
-
-  const data = (await response.json()) as Record<string, unknown>;
   const iss = typeof data.iss === "string" ? data.iss.trim() : "";
   const aud = typeof data.aud === "string" ? data.aud : "";
   const sub = typeof data.sub === "string" ? data.sub.trim() : "";
@@ -570,14 +587,30 @@ export function createAuthService(options: AuthServiceOptions = {}) {
     }
 
     const userDto = await prisma.$transaction(async (tx) => {
+      // Acquire users lock before verification_tokens to keep a consistent lock order
+      // across resendEmailVerification, verifyEmail, forgotPassword, resetPassword, and googleAuth.
+      const lockedUsers = await tx.$queryRaw<
+        Array<{ id: string; email: string; email_verified_at: Date | null }>
+      >`SELECT id, email, email_verified_at FROM users WHERE id = ${userId}::uuid FOR UPDATE`;
+
+      const userRecord = lockedUsers[0];
+      if (!userRecord) {
+        throw new AppError({
+          statusCode: 401,
+          code: "UNAUTHORIZED",
+          message: "Authentication required",
+        });
+      }
+
+      const consumedAt = new Date();
       const consumed = await tx.verificationToken.updateMany({
         where: {
           id: token.id,
           consumedAt: null,
           attempts: { lt: OTP_MAX_ATTEMPTS },
-          expiresAt: { gt: now },
+          expiresAt: { gt: consumedAt },
         },
-        data: { consumedAt: now },
+        data: { consumedAt },
       });
 
       if (consumed.count !== 1) {
@@ -592,31 +625,23 @@ export function createAuthService(options: AuthServiceOptions = {}) {
           purpose: "email_verification",
           consumedAt: null,
         },
-        data: { consumedAt: now },
+        data: { consumedAt },
       });
 
-      const userRecord = await tx.user.findUnique({
-        where: { id: userId },
-        select: { id: true, email: true, emailVerifiedAt: true },
-      });
-
-      if (!userRecord) {
-        throw new AppError({
-          statusCode: 401,
-          code: "UNAUTHORIZED",
-          message: "Authentication required",
-        });
-      }
-
-      if (userRecord.emailVerifiedAt === null) {
+      if (userRecord.email_verified_at === null) {
         await tx.user.update({
           where: { id: userId },
-          data: { emailVerifiedAt: now },
+          data: { emailVerifiedAt: consumedAt },
           select: { id: true },
         });
       }
 
-      await activatePendingInvitations(tx, userId, userRecord.email, now);
+      await activatePendingInvitations(
+        tx,
+        userId,
+        userRecord.email,
+        consumedAt,
+      );
 
       const safeUser = await getSafeUserWithMemberships(userId, tx);
       if (!safeUser) {
@@ -776,9 +801,22 @@ export function createAuthService(options: AuthServiceOptions = {}) {
     const targetUserId = token.userId;
     const expectedTokenVersion = token.user.tokenVersion;
     const newPasswordHash = await hashPassword(input.newPassword, nodeEnv);
-    const consumedAt = new Date();
 
     await prisma.$transaction(async (tx) => {
+      // Acquire users lock before verification_tokens to prevent lock-order deadlocks
+      // with concurrent forgotPassword requests.
+      const lockedUsers = await tx.$queryRaw<
+        Array<{ id: string }>
+      >`SELECT id FROM users WHERE email = ${input.email} FOR UPDATE`;
+
+      const lockedUser = lockedUsers[0];
+      if (!lockedUser || lockedUser.id !== targetUserId) {
+        throw createInvalidOrExpiredCodeError(
+          "Reset code is invalid or has expired",
+        );
+      }
+
+      const consumedAt = new Date();
       const consumed = await tx.verificationToken.updateMany({
         where: {
           id: token.id,
@@ -861,89 +899,121 @@ export function createAuthService(options: AuthServiceOptions = {}) {
         ? identity.fullName.trim().slice(0, 120)
         : (normalizedEmail.split("@")[0] ?? "MASAR User").slice(0, 120);
 
-    const result = await prisma.$transaction(async (tx) => {
-      const now = new Date();
-      const bySubRows = await tx.$queryRaw<
-        Array<{
-          id: string;
-          email: string;
-          email_verified_at: Date | null;
-          token_version: number;
-        }>
-      >`SELECT id, email, email_verified_at, token_version FROM users WHERE google_sub = ${normalizedSub} FOR UPDATE`;
-
-      const bySub = bySubRows[0];
-      let user: {
-        id: string;
-        email: string;
-        emailVerifiedAt: Date | null;
-        tokenVersion: number;
-      } | null = bySub
-        ? {
-            id: bySub.id,
-            email: bySub.email,
-            emailVerifiedAt: bySub.email_verified_at,
-            tokenVersion: bySub.token_version,
-          }
-        : null;
-
-      if (!user) {
-        const byEmailRows = await tx.$queryRaw<
+    const runGoogleAuthTransaction = () =>
+      prisma.$transaction(async (tx) => {
+        const bySubRows = await tx.$queryRaw<
           Array<{
             id: string;
             email: string;
             email_verified_at: Date | null;
-            google_sub: string | null;
             token_version: number;
           }>
-        >`SELECT id, email, email_verified_at, google_sub, token_version FROM users WHERE email = ${normalizedEmail} FOR UPDATE`;
+        >`SELECT id, email, email_verified_at, token_version FROM users WHERE google_sub = ${normalizedSub} FOR UPDATE`;
 
-        const byEmail = byEmailRows[0];
+        const bySub = bySubRows[0];
+        let user: {
+          id: string;
+          email: string;
+          emailVerifiedAt: Date | null;
+          tokenVersion: number;
+        } | null = bySub
+          ? {
+              id: bySub.id,
+              email: bySub.email,
+              emailVerifiedAt: bySub.email_verified_at,
+              tokenVersion: bySub.token_version,
+            }
+          : null;
 
-        if (byEmail) {
-          if (byEmail.google_sub && byEmail.google_sub !== normalizedSub) {
-            throw new AppError({
-              statusCode: 409,
-              code: "GOOGLE_ACCOUNT_CONFLICT",
-              message: "This email is already linked to another Google account",
-            });
-          }
+        let byEmail:
+          | {
+              id: string;
+              email: string;
+              email_verified_at: Date | null;
+              google_sub: string | null;
+              token_version: number;
+            }
+          | undefined;
 
-          if (byEmail.email_verified_at === null) {
-            // Safe Verified Claim: neutralize any unverified local account squatter
-            // by clearing passwordHash, revoking existing sessions, resetting
-            // unverified profile fields, and consuming open OTP tokens.
-            user = await tx.user.update({
-              where: { id: byEmail.id },
+        if (!user) {
+          const byEmailRows = await tx.$queryRaw<
+            Array<{
+              id: string;
+              email: string;
+              email_verified_at: Date | null;
+              google_sub: string | null;
+              token_version: number;
+            }>
+          >`SELECT id, email, email_verified_at, google_sub, token_version FROM users WHERE email = ${normalizedEmail} FOR UPDATE`;
+
+          byEmail = byEmailRows[0];
+        }
+
+        const now = new Date();
+
+        if (!user) {
+          if (byEmail) {
+            if (byEmail.google_sub && byEmail.google_sub !== normalizedSub) {
+              throw new AppError({
+                statusCode: 409,
+                code: "GOOGLE_ACCOUNT_CONFLICT",
+                message:
+                  "This email is already linked to another Google account",
+              });
+            }
+
+            if (byEmail.email_verified_at === null) {
+              // Safe Verified Claim: neutralize any unverified local account squatter
+              // by clearing passwordHash, revoking existing sessions, resetting
+              // unverified profile fields, and consuming open OTP tokens.
+              user = await tx.user.update({
+                where: { id: byEmail.id },
+                data: {
+                  googleSub: normalizedSub,
+                  emailVerifiedAt: now,
+                  passwordHash: null,
+                  tokenVersion: { increment: 1 },
+                  fullName: normalizedFullName,
+                  phone: null,
+                },
+                select: {
+                  id: true,
+                  email: true,
+                  emailVerifiedAt: true,
+                  tokenVersion: true,
+                },
+              });
+
+              await tx.verificationToken.updateMany({
+                where: {
+                  OR: [{ userId: byEmail.id }, { email: byEmail.email }],
+                  purpose: { in: ["email_verification", "password_reset"] },
+                  consumedAt: null,
+                },
+                data: { consumedAt: now },
+              });
+            } else {
+              user = await tx.user.update({
+                where: { id: byEmail.id },
+                data: {
+                  googleSub: normalizedSub,
+                },
+                select: {
+                  id: true,
+                  email: true,
+                  emailVerifiedAt: true,
+                  tokenVersion: true,
+                },
+              });
+            }
+          } else {
+            user = await tx.user.create({
               data: {
+                email: normalizedEmail,
+                fullName: normalizedFullName,
                 googleSub: normalizedSub,
                 emailVerifiedAt: now,
                 passwordHash: null,
-                tokenVersion: { increment: 1 },
-                fullName: normalizedFullName,
-                phone: null,
-              },
-              select: {
-                id: true,
-                email: true,
-                emailVerifiedAt: true,
-                tokenVersion: true,
-              },
-            });
-
-            await tx.verificationToken.updateMany({
-              where: {
-                OR: [{ userId: byEmail.id }, { email: byEmail.email }],
-                purpose: { in: ["email_verification", "password_reset"] },
-                consumedAt: null,
-              },
-              data: { consumedAt: now },
-            });
-          } else {
-            user = await tx.user.update({
-              where: { id: byEmail.id },
-              data: {
-                googleSub: normalizedSub,
               },
               select: {
                 id: true,
@@ -953,42 +1023,36 @@ export function createAuthService(options: AuthServiceOptions = {}) {
               },
             });
           }
-        } else {
-          user = await tx.user.create({
-            data: {
-              email: normalizedEmail,
-              fullName: normalizedFullName,
-              googleSub: normalizedSub,
-              emailVerifiedAt: now,
-              passwordHash: null,
-            },
-            select: {
-              id: true,
-              email: true,
-              emailVerifiedAt: true,
-              tokenVersion: true,
-            },
+        }
+
+        await activatePendingInvitations(tx, user.id, user.email, now);
+
+        const userDto = await getSafeUserWithMemberships(user.id, tx);
+        if (!userDto) {
+          throw new AppError({
+            statusCode: 500,
+            jsendStatus: "error",
+            code: "USER_LOAD_FAILED",
+            message: "Failed to load user account",
           });
         }
+
+        return {
+          userDto,
+          tokenVersion: user.tokenVersion,
+        };
+      });
+
+    let result: { userDto: SafeUserDto; tokenVersion: number };
+    try {
+      result = await runGoogleAuthTransaction();
+    } catch (err) {
+      if (isPrismaUniqueConstraintError(err)) {
+        result = await runGoogleAuthTransaction();
+      } else {
+        throw err;
       }
-
-      await activatePendingInvitations(tx, user.id, user.email, now);
-
-      const userDto = await getSafeUserWithMemberships(user.id, tx);
-      if (!userDto) {
-        throw new AppError({
-          statusCode: 500,
-          jsendStatus: "error",
-          code: "USER_LOAD_FAILED",
-          message: "Failed to load user account",
-        });
-      }
-
-      return {
-        userDto,
-        tokenVersion: user.tokenVersion,
-      };
-    });
+    }
 
     const token = signAuthToken(
       { sub: result.userDto.id, tokenVersion: result.tokenVersion },

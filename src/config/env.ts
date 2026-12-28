@@ -15,9 +15,28 @@ dotenv.config({
 const DEV_TEST_DEFAULT_OTP_PEPPER =
   "masar-dev-test-only-otp-pepper-replace-in-production-32b";
 
+const PLACEHOLDER_OTP_PEPPERS = new Set([
+  DEV_TEST_DEFAULT_OTP_PEPPER,
+  "replace-with-at-least-32-random-otp-pepper-characters",
+]);
+
+const MAX_TRUST_PROXY_HOPS = 10;
+
 const TRUSTED_PROXY_PRESETS = new Set(["loopback", "linklocal", "uniquelocal"]);
 
 export type TrustProxySetting = false | number | string;
+
+function isWeakOrPlaceholderOtpPepper(value: string): boolean {
+  const trimmed = value.trim();
+  const lowered = trimmed.toLowerCase();
+  if (
+    PLACEHOLDER_OTP_PEPPERS.has(lowered) ||
+    lowered.startsWith("replace-with")
+  ) {
+    return true;
+  }
+  return new Set(trimmed).size < 6;
+}
 
 function isValidProxyToken(token: string): boolean {
   const lowered = token.toLowerCase();
@@ -42,9 +61,10 @@ function isValidProxyToken(token: string): boolean {
   }
 
   const prefix = Number.parseInt(prefixText, 10);
+  // Reject trust-all CIDR prefixes (/0 such as 0.0.0.0/0 or ::/0).
   return ipVersion === 4
-    ? prefix >= 0 && prefix <= 32
-    : prefix >= 0 && prefix <= 128;
+    ? prefix >= 1 && prefix <= 32
+    : prefix >= 1 && prefix <= 128;
 }
 
 export function parseTrustProxyValue(raw: unknown): TrustProxySetting {
@@ -54,14 +74,14 @@ export function parseTrustProxyValue(raw: unknown): TrustProxySetting {
 
   if (raw === true) {
     throw new Error(
-      'TRUST_PROXY cannot be true; use "false", a hop count (e.g. "1"), or trusted proxy subnets (e.g. "loopback")',
+      'TRUST_PROXY cannot be true; use "false", a hop count (1-10), or trusted proxy subnets (e.g. "loopback")',
     );
   }
 
   if (typeof raw === "number") {
-    if (!Number.isInteger(raw) || raw < 0) {
+    if (!Number.isSafeInteger(raw) || raw < 0 || raw > MAX_TRUST_PROXY_HOPS) {
       throw new Error(
-        "TRUST_PROXY numeric hop count must be a non-negative integer",
+        `TRUST_PROXY numeric hop count must be an integer between 0 and ${MAX_TRUST_PROXY_HOPS}`,
       );
     }
     return raw === 0 ? false : raw;
@@ -79,12 +99,22 @@ export function parseTrustProxyValue(raw: unknown): TrustProxySetting {
 
   if (lowered === "true") {
     throw new Error(
-      'TRUST_PROXY cannot be "true"; use "false", a hop count (e.g. "1"), or trusted proxy subnets (e.g. "loopback")',
+      'TRUST_PROXY cannot be "true"; use "false", a hop count (1-10), or trusted proxy subnets (e.g. "loopback")',
     );
   }
 
   if (/^[1-9]\d*$/.test(trimmed)) {
-    return Number.parseInt(trimmed, 10);
+    const hops = Number(trimmed);
+    if (
+      !Number.isSafeInteger(hops) ||
+      hops < 1 ||
+      hops > MAX_TRUST_PROXY_HOPS
+    ) {
+      throw new Error(
+        `TRUST_PROXY hop count must be an integer between 1 and ${MAX_TRUST_PROXY_HOPS}`,
+      );
+    }
+    return hops;
   }
 
   const parts = trimmed
@@ -165,13 +195,22 @@ export const envSchema = z
     ),
   })
   .superRefine((data, ctx) => {
-    if (data.NODE_ENV === "production" && !data.OTP_PEPPER) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["OTP_PEPPER"],
-        message:
-          "OTP_PEPPER is required in production and must be at least 32 characters long",
-      });
+    if (data.NODE_ENV === "production") {
+      if (!data.OTP_PEPPER) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["OTP_PEPPER"],
+          message:
+            "OTP_PEPPER is required in production and must be at least 32 characters long",
+        });
+      } else if (isWeakOrPlaceholderOtpPepper(data.OTP_PEPPER)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["OTP_PEPPER"],
+          message:
+            "OTP_PEPPER cannot be a placeholder or low-entropy value in production",
+        });
+      }
     }
   })
   .transform((data) => ({

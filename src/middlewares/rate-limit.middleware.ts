@@ -22,7 +22,7 @@ export interface CreateAccountRateLimiterOptions extends CreateRateLimiterOption
   keySource: AccountRateLimitKeySource;
 }
 
-const MAX_RAW_EMAIL_KEY_LENGTH = 320;
+const MAX_NORMALIZED_EMAIL_KEY_LENGTH = 254;
 
 function extractNormalizedEmailKey(req: Request): string | null {
   const body: unknown = req.body;
@@ -35,12 +35,11 @@ function extractNormalizedEmailKey(req: Request): string | null {
     return null;
   }
 
-  const bounded =
-    rawEmail.length > MAX_RAW_EMAIL_KEY_LENGTH
-      ? rawEmail.slice(0, MAX_RAW_EMAIL_KEY_LENGTH)
-      : rawEmail;
-  const normalized = bounded.trim().toLowerCase();
-  return normalized.length > 0 ? normalized : null;
+  const normalized = rawEmail.trim().toLowerCase();
+  if (!normalized) {
+    return null;
+  }
+  return normalized.slice(0, MAX_NORMALIZED_EMAIL_KEY_LENGTH);
 }
 
 function extractAuthenticatedUserKey(req: Request): string | null {

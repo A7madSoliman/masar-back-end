@@ -27,6 +27,29 @@ function getPrismaErrorCode(err: unknown): string | null {
   return typeof code === "string" ? code : null;
 }
 
+function isConcurrentConflictError(err: unknown): boolean {
+  const directCode = getPrismaErrorCode(err);
+  if (directCode === "P2034" || directCode === "40P01") {
+    return true;
+  }
+  if (typeof err === "object" && err !== null) {
+    const candidate = err as {
+      meta?: { code?: unknown };
+      cause?: unknown;
+    };
+    if (candidate.meta?.code === "40P01") {
+      return true;
+    }
+    if (candidate.cause) {
+      const causeCode = getPrismaErrorCode(candidate.cause);
+      if (causeCode === "P2034" || causeCode === "40P01") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function logServerError(
   req: Request,
   error: Error,
@@ -87,14 +110,15 @@ export function createErrorMiddleware(
     }
 
     if (err instanceof AppError) {
-      if (err.statusCode >= 500) {
-        logServerError(req, err, {
-          statusCode: err.statusCode,
-          code: err.code,
-        });
-      }
-
       if (err.jsendStatus === "fail") {
+        if (err.statusCode >= 500) {
+          const sanitizedPath = req.baseUrl
+            ? `${req.baseUrl}${req.path}`
+            : req.path;
+          console.warn(
+            `[http ${err.statusCode}] ${req.method} ${sanitizedPath} (${err.code})`,
+          );
+        }
         res.status(err.statusCode).json(
           jsendFail({
             code: err.code,
@@ -105,10 +129,27 @@ export function createErrorMiddleware(
         return;
       }
 
+      if (err.statusCode >= 500) {
+        logServerError(req, err, {
+          statusCode: err.statusCode,
+          code: err.code,
+        });
+      }
+
       res.status(err.statusCode).json(
         jsendError(err.message, {
           code: err.code,
           ...(!isProduction && err.stack ? { stack: err.stack } : {}),
+        }),
+      );
+      return;
+    }
+
+    if (isConcurrentConflictError(err)) {
+      res.status(409).json(
+        jsendFail({
+          code: "CONCURRENT_CONFLICT",
+          message: "Request conflicted with a concurrent update. Please retry.",
         }),
       );
       return;
