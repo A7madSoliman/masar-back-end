@@ -2,9 +2,14 @@ import { Router } from "express";
 import { env } from "../config/env.js";
 import type { Env } from "../config/env.js";
 import { createAuthController } from "../controllers/auth.controller.js";
-import { createRequireAuthMiddleware } from "../middlewares/auth.middleware.js";
 import {
+  createOptionalAuthMiddleware,
+  createRequireAuthMiddleware,
+} from "../middlewares/auth.middleware.js";
+import {
+  createAuthAccountRateLimiter,
   createAuthMutationRateLimiter,
+  createOtpAccountRateLimiter,
   createOtpRateLimiter,
 } from "../middlewares/rate-limit.middleware.js";
 import { validateRequest } from "../middlewares/validate.middleware.js";
@@ -25,9 +30,12 @@ export interface AuthRouterOptions {
   cookieName?: string;
   jwtSecret?: string;
   jwtExpiresIn?: string;
+  otpPepper?: string;
   enableRateLimit?: boolean;
   authMutationLimit?: number;
+  accountAuthMutationLimit?: number;
   otpLimit?: number;
+  accountOtpLimit?: number;
   rateLimitWindowMs?: number;
   otpDispatcher?: OtpDispatcher;
   otpResendCooldownMs?: number;
@@ -47,6 +55,7 @@ export function createAuthRouter(options: AuthRouterOptions = {}): Router {
     nodeEnv,
     jwtSecret,
     jwtExpiresIn,
+    otpPepper: options.otpPepper,
     otpDispatcher: options.otpDispatcher,
     otpResendCooldownMs: options.otpResendCooldownMs,
     googleClientId: options.googleClientId,
@@ -61,53 +70,112 @@ export function createAuthRouter(options: AuthRouterOptions = {}): Router {
   });
 
   const requireAuth = createRequireAuthMiddleware({ cookieName, jwtSecret });
+  const optionalAuth = createOptionalAuthMiddleware({ cookieName, jwtSecret });
   const authMutationLimiter = createAuthMutationRateLimiter(enableRateLimit, {
     limit: options.authMutationLimit,
     windowMs: options.rateLimitWindowMs,
   });
+  const signupAccountLimiter = createAuthAccountRateLimiter(
+    enableRateLimit,
+    "signup",
+    {
+      limit: options.accountAuthMutationLimit,
+      windowMs: options.rateLimitWindowMs,
+    },
+  );
+  const loginAccountLimiter = createAuthAccountRateLimiter(
+    enableRateLimit,
+    "login",
+    {
+      limit: options.accountAuthMutationLimit,
+      windowMs: options.rateLimitWindowMs,
+    },
+  );
   const otpLimiter = createOtpRateLimiter(enableRateLimit, {
     limit: options.otpLimit,
     windowMs: options.rateLimitWindowMs,
   });
+  const verifyEmailResendAccountLimiter = createOtpAccountRateLimiter(
+    enableRateLimit,
+    "verify-email-resend",
+    "authUser",
+    {
+      limit: options.accountOtpLimit,
+      windowMs: options.rateLimitWindowMs,
+    },
+  );
+  const verifyEmailAccountLimiter = createOtpAccountRateLimiter(
+    enableRateLimit,
+    "verify-email",
+    "authUser",
+    {
+      limit: options.accountOtpLimit,
+      windowMs: options.rateLimitWindowMs,
+    },
+  );
+  const forgotPasswordAccountLimiter = createOtpAccountRateLimiter(
+    enableRateLimit,
+    "forgot-password",
+    "bodyEmail",
+    {
+      limit: options.accountOtpLimit,
+      windowMs: options.rateLimitWindowMs,
+    },
+  );
+  const resetPasswordAccountLimiter = createOtpAccountRateLimiter(
+    enableRateLimit,
+    "reset-password",
+    "bodyEmail",
+    {
+      limit: options.accountOtpLimit,
+      windowMs: options.rateLimitWindowMs,
+    },
+  );
 
   const router = Router();
 
   router.post(
     "/signup",
     authMutationLimiter,
+    signupAccountLimiter,
     validateRequest({ body: signupBodySchema }),
     controller.signup,
   );
   router.post(
     "/login",
     authMutationLimiter,
+    loginAccountLimiter,
     validateRequest({ body: loginBodySchema }),
     controller.login,
   );
-  router.post("/logout", controller.logout);
+  router.post("/logout", optionalAuth, controller.logout);
   router.get("/me", requireAuth, controller.me);
   router.post(
     "/verify-email/resend",
     otpLimiter,
     requireAuth,
+    verifyEmailResendAccountLimiter,
     controller.resendEmailVerification,
   );
   router.post(
     "/verify-email",
     otpLimiter,
     requireAuth,
+    verifyEmailAccountLimiter,
     validateRequest({ body: verifyEmailBodySchema }),
     controller.verifyEmail,
   );
   router.post(
     "/forgot-password",
     otpLimiter,
+    forgotPasswordAccountLimiter,
     validateRequest({ body: forgotPasswordBodySchema }),
     controller.forgotPassword,
   );
   router.post(
     "/reset-password",
     otpLimiter,
+    resetPasswordAccountLimiter,
     validateRequest({ body: resetPasswordBodySchema }),
     controller.resetPassword,
   );

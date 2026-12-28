@@ -1,5 +1,9 @@
 import { z } from "zod";
-import { phoneSchema, strongPasswordSchema } from "./auth.validator.js";
+import {
+  isWithinBcryptByteLimit,
+  phoneSchema,
+  strongPasswordSchema,
+} from "./auth.validator.js";
 
 export const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -65,7 +69,8 @@ export const changePasswordBodySchema = z
     currentPassword: z
       .string()
       .min(1, "Current password is required")
-      .max(72, "Password is too long"),
+      .max(72, "Password is too long")
+      .refine(isWithinBcryptByteLimit, "Password is too long"),
     newPassword: strongPasswordSchema,
     confirmPassword: z.string().optional(),
   })

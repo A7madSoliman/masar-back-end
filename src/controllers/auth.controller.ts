@@ -56,11 +56,15 @@ export function createAuthController(options: AuthControllerOptions) {
       isProduction,
       cookieName,
       expiresIn: jwtExpiresIn,
+      persistent: body.rememberMe ?? true,
     });
     res.status(200).json(jsendSuccess({ user: result.user }));
   };
 
-  const logout: RequestHandler = (_req, res) => {
+  const logout: RequestHandler = async (req, res) => {
+    if (req.user?.id) {
+      await authService.logout(req.user.id);
+    }
     clearAuthCookie(res, { isProduction, cookieName });
     res.status(200).json(jsendSuccess({ message: "Signed out successfully" }));
   };

@@ -19,10 +19,17 @@ export const phoneSchema = z
     "Please enter a valid phone number",
   );
 
+export const MAX_BCRYPT_PASSWORD_BYTES = 72;
+
+export function isWithinBcryptByteLimit(value: string): boolean {
+  return Buffer.byteLength(value, "utf8") <= MAX_BCRYPT_PASSWORD_BYTES;
+}
+
 export const strongPasswordSchema = z
   .string()
   .min(8, "Password must be at least 8 characters")
   .max(72, "Password must be at most 72 characters")
+  .refine(isWithinBcryptByteLimit, "Password must be at most 72 bytes")
   .refine(
     (value) =>
       value.trim().length >= 8 && /[A-Za-z]/.test(value) && /\d/.test(value),
@@ -50,7 +57,8 @@ export const loginBodySchema = z.object({
   password: z
     .string()
     .min(1, "Password is required")
-    .max(72, "Password is too long"),
+    .max(72, "Password is too long")
+    .refine(isWithinBcryptByteLimit, "Password is too long"),
   rememberMe: z.boolean().optional(),
 });
 

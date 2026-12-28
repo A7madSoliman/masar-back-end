@@ -1,11 +1,16 @@
 import bcrypt from "bcrypt";
 import request from "supertest";
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app.js";
-import { env } from "../src/config/env.js";
+import { env, envSchema, parseTrustProxyValue } from "../src/config/env.js";
 import { disconnectPrisma, prisma } from "../src/config/prisma.js";
+import { defaultGoogleIdTokenVerifier } from "../src/services/auth.service.js";
 import type { OtpDispatchPayload } from "../src/services/notification.service.js";
-import { hashToken } from "../src/utils/crypto.js";
+import {
+  hashOtpCode,
+  hashToken,
+  verifyOtpCodeHash,
+} from "../src/utils/crypto.js";
 import { signAuthToken } from "../src/utils/jwt.js";
 
 const TEST_DOMAIN = "@auth-test.example";
@@ -148,7 +153,14 @@ describe("BE-002 Single Identity Authentication & Session Security", () => {
     });
     expect(dbToken).not.toBeNull();
     expect(dbToken?.tokenHash).not.toBe(rawOtp);
-    expect(dbToken?.tokenHash).toBe(hashToken(rawOtp));
+    expect(dbToken?.tokenHash).not.toBe(hashToken(rawOtp));
+    expect(dbToken?.tokenHash).toBe(
+      hashOtpCode({
+        purpose: "email_verification",
+        email: "mixed.case@auth-test.example",
+        code: rawOtp,
+      }),
+    );
   });
 
   it("sets Secure attribute on auth cookie when running in production mode", async () => {
@@ -640,5 +652,1287 @@ describe("BE-002 Single Identity Authentication & Session Security", () => {
         message: "Too many authentication attempts. Please try again later.",
       },
     });
+  });
+
+  it("uses keyed domain-separated HMAC-SHA-256 OTP hashes and enforces OTP_PEPPER/TRUST_PROXY env validation", () => {
+    const emailHash = hashOtpCode({
+      purpose: "email_verification",
+      email: "  USER@Auth-Test.Example ",
+      code: "123456",
+      pepper: "pepper-a-at-least-32-characters-long-0001",
+    });
+    const resetHash = hashOtpCode({
+      purpose: "password_reset",
+      email: "user@auth-test.example",
+      code: "123456",
+      pepper: "pepper-a-at-least-32-characters-long-0001",
+    });
+    const otherEmailHash = hashOtpCode({
+      purpose: "email_verification",
+      email: "other@auth-test.example",
+      code: "123456",
+      pepper: "pepper-a-at-least-32-characters-long-0001",
+    });
+    const otherPepperHash = hashOtpCode({
+      purpose: "email_verification",
+      email: "user@auth-test.example",
+      code: "123456",
+      pepper: "pepper-b-at-least-32-characters-long-0002",
+    });
+
+    expect(emailHash).not.toBe(hashToken("123456"));
+    expect(emailHash).not.toBe(resetHash);
+    expect(emailHash).not.toBe(otherEmailHash);
+    expect(emailHash).not.toBe(otherPepperHash);
+
+    expect(
+      verifyOtpCodeHash({
+        purpose: "email_verification",
+        email: "user@auth-test.example",
+        code: "123456",
+        expectedHash: emailHash,
+        pepper: "pepper-a-at-least-32-characters-long-0001",
+      }),
+    ).toBe(true);
+    expect(
+      verifyOtpCodeHash({
+        purpose: "email_verification",
+        email: "user@auth-test.example",
+        code: "123456",
+        expectedHash: emailHash,
+        pepper: "pepper-b-at-least-32-characters-long-0002",
+      }),
+    ).toBe(false);
+    expect(
+      verifyOtpCodeHash({
+        purpose: "email_verification",
+        email: "user@auth-test.example",
+        code: "123456",
+        expectedHash: "not-a-valid-hex-hash",
+        pepper: "pepper-a-at-least-32-characters-long-0001",
+      }),
+    ).toBe(false);
+
+    const baseProdEnv = {
+      NODE_ENV: "production",
+      PORT: "4000",
+      DATABASE_URL: "postgresql://postgres:postgres@localhost:5432/masar",
+      FRONTEND_ORIGIN: "https://masar.example",
+      JWT_SECRET: "prod-jwt-secret-that-is-at-least-32-characters",
+    };
+
+    expect(envSchema.safeParse(baseProdEnv).success).toBe(false);
+    expect(
+      envSchema.safeParse({
+        ...baseProdEnv,
+        OTP_PEPPER: "prod-otp-pepper-that-is-at-least-32-characters",
+        TRUST_PROXY: "true",
+      }).success,
+    ).toBe(false);
+    expect(
+      envSchema.safeParse({
+        ...baseProdEnv,
+        OTP_PEPPER: "prod-otp-pepper-that-is-at-least-32-characters",
+        TRUST_PROXY: "1",
+      }).success,
+    ).toBe(true);
+
+    expect(parseTrustProxyValue(undefined)).toBe(false);
+    expect(parseTrustProxyValue("false")).toBe(false);
+    expect(parseTrustProxyValue("0")).toBe(false);
+    expect(parseTrustProxyValue("2")).toBe(2);
+    expect(parseTrustProxyValue("loopback, 10.0.0.0/8")).toBe(
+      "loopback,10.0.0.0/8",
+    );
+    expect(() => parseTrustProxyValue("true")).toThrow();
+    expect(() => parseTrustProxyValue(true)).toThrow();
+    expect(() => parseTrustProxyValue("not-a-proxy")).toThrow();
+  });
+
+  it("POST /api/v1/auth/logout revokes pre-logout JWT via tokenVersion and remains idempotent without valid cookies", async () => {
+    const signupRes = await request(testApp).post("/api/v1/auth/signup").send({
+      fullName: "Logout Revoke User",
+      email: "logout.revoke@auth-test.example",
+      password: "StrongPassword123",
+    });
+    expect(signupRes.status).toBe(201);
+    const cookiePair = extractCookiePair(findAuthCookieHeader(signupRes));
+
+    const meBefore = await request(testApp)
+      .get("/api/v1/auth/me")
+      .set("Cookie", cookiePair);
+    expect(meBefore.status).toBe(200);
+
+    const logoutRes = await request(testApp)
+      .post("/api/v1/auth/logout")
+      .set("Cookie", cookiePair);
+    expect(logoutRes.status).toBe(200);
+    expect(findAuthCookieHeader(logoutRes)).toMatch(
+      /Expires=Thu, 01 Jan 1970/i,
+    );
+
+    // Replaying the captured pre-logout cookie must fail immediately.
+    const replayMe = await request(testApp)
+      .get("/api/v1/auth/me")
+      .set("Cookie", cookiePair);
+    expect(replayMe.status).toBe(401);
+
+    const dbUserAfterFirstLogout = await prisma.user.findUnique({
+      where: { email: "logout.revoke@auth-test.example" },
+      select: { tokenVersion: true },
+    });
+    expect(dbUserAfterFirstLogout?.tokenVersion).toBe(1);
+
+    // Calling logout again with revoked cookie, forged cookie, or no cookie stays idempotent 200.
+    const repeatLogout = await request(testApp)
+      .post("/api/v1/auth/logout")
+      .set("Cookie", cookiePair);
+    expect(repeatLogout.status).toBe(200);
+
+    const forgedLogout = await request(testApp)
+      .post("/api/v1/auth/logout")
+      .set("Cookie", `${env.COOKIE_NAME}=not-a-valid-jwt`);
+    expect(forgedLogout.status).toBe(200);
+
+    const anonymousLogout = await request(testApp).post("/api/v1/auth/logout");
+    expect(anonymousLogout.status).toBe(200);
+
+    const dbUserAfterRepeats = await prisma.user.findUnique({
+      where: { email: "logout.revoke@auth-test.example" },
+      select: { tokenVersion: true },
+    });
+    expect(dbUserAfterRepeats?.tokenVersion).toBe(1);
+  });
+
+  it("Google OAuth enforces emailVerified/iss/timeout, neutralizes unverified local pre-hijacking, preserves verified local links, and rejects sub conflicts", async () => {
+    const clientId = "test-google-client-id.apps.googleusercontent.com";
+    const originalFetch = globalThis.fetch;
+
+    // 1. defaultGoogleIdTokenVerifier rejects invalid/missing iss and handles fetch timeout cleanly.
+    try {
+      let capturedSignal: AbortSignal | undefined;
+      globalThis.fetch = vi.fn(async (_input, init) => {
+        capturedSignal = init?.signal ?? undefined;
+        return new Response(
+          JSON.stringify({
+            iss: "https://evil-issuer.example",
+            aud: clientId,
+            sub: "google-sub-bad-iss",
+            email: "bad.iss@auth-test.example",
+            email_verified: "true",
+            exp: String(Math.floor(Date.now() / 1000) + 3600),
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as typeof fetch;
+
+      await expect(
+        defaultGoogleIdTokenVerifier("token-bad-iss", clientId),
+      ).rejects.toMatchObject({
+        statusCode: 401,
+        code: "INVALID_GOOGLE_TOKEN",
+      });
+      expect(capturedSignal).toBeDefined();
+
+      globalThis.fetch = vi.fn(async () => {
+        throw new DOMException("The operation timed out", "TimeoutError");
+      }) as typeof fetch;
+
+      await expect(
+        defaultGoogleIdTokenVerifier("token-timeout", clientId),
+      ).rejects.toMatchObject({
+        statusCode: 401,
+        code: "INVALID_GOOGLE_TOKEN",
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    // 2. googleAuth rejects emailVerified: false even when returned by a custom verifier.
+    const unverifiedGoogleApp = createApp({
+      nodeEnv: "test",
+      frontendOrigin: "http://localhost:3000",
+      enableRateLimit: false,
+      auth: {
+        googleClientId: clientId,
+        verifyGoogleIdToken: async () => ({
+          sub: "google-sub-unverified",
+          email: "unverified.google@auth-test.example",
+          fullName: "Unverified Google",
+          emailVerified: false,
+        }),
+      },
+    });
+
+    const unverifiedRes = await request(unverifiedGoogleApp)
+      .post("/api/v1/auth/google")
+      .send({ idToken: "unverified-token" });
+    expect(unverifiedRes.status).toBe(401);
+    expect(unverifiedRes.body.data.code).toBe("INVALID_GOOGLE_TOKEN");
+
+    // 3. Safe Verified Claim against an unverified local squatter account.
+    const org = await prisma.organization.create({
+      data: { name: TEST_ORG_NAME },
+    });
+    await prisma.organizationMember.create({
+      data: {
+        organizationId: org.id,
+        userId: null,
+        invitedEmail: "victim@auth-test.example",
+        displayName: "Victim Employee",
+        role: "employee",
+        status: "pending",
+        invitedAt: new Date("2026-12-20T09:00:00Z"),
+      },
+    });
+
+    const claimOtps: OtpDispatchPayload[] = [];
+    const claimApp = createApp({
+      nodeEnv: "test",
+      frontendOrigin: "http://localhost:3000",
+      enableRateLimit: false,
+      auth: {
+        otpResendCooldownMs: 0,
+        otpDispatcher: (payload) => {
+          claimOtps.push(payload);
+        },
+        googleClientId: clientId,
+        verifyGoogleIdToken: async (token) => {
+          if (token === "victim-google-token") {
+            return {
+              sub: "google-sub-victim",
+              email: "victim@auth-test.example",
+              fullName: "Victim Google Name",
+              emailVerified: true,
+            };
+          }
+          if (token === "conflict-google-token") {
+            return {
+              sub: "google-sub-other-person",
+              email: "victim@auth-test.example",
+              fullName: "Other Person",
+              emailVerified: true,
+            };
+          }
+          return {
+            sub: "google-sub-verified-local",
+            email: "verified.local@auth-test.example",
+            fullName: "Verified Local Google",
+            emailVerified: true,
+          };
+        },
+      },
+    });
+
+    const squatterSignup = await request(claimApp)
+      .post("/api/v1/auth/signup")
+      .send({
+        fullName: "Squatter Name",
+        email: "victim@auth-test.example",
+        phone: "+20 100 555 0100",
+        password: "SquatterPassword123",
+      });
+    expect(squatterSignup.status).toBe(201);
+    const squatterCookie = extractCookiePair(
+      findAuthCookieHeader(squatterSignup),
+    );
+
+    // Also create an unconsumed password_reset token before victim claims via Google.
+    const preClaimForgot = await request(claimApp)
+      .post("/api/v1/auth/forgot-password")
+      .send({ email: "victim@auth-test.example" });
+    expect(preClaimForgot.status).toBe(200);
+
+    const victimGoogleRes = await request(claimApp)
+      .post("/api/v1/auth/google")
+      .send({ idToken: "victim-google-token" });
+    expect(victimGoogleRes.status).toBe(200);
+    expect(victimGoogleRes.body.data.user).toMatchObject({
+      email: "victim@auth-test.example",
+      fullName: "Victim Google Name",
+      phone: null,
+      emailVerified: true,
+    });
+    expect(victimGoogleRes.body.data.user.memberships).toHaveLength(1);
+    expect(victimGoogleRes.body.data.user.memberships[0]).toMatchObject({
+      organizationId: org.id,
+      status: "active",
+    });
+
+    const victimCookie = extractCookiePair(
+      findAuthCookieHeader(victimGoogleRes),
+    );
+
+    // Squatter's cookie is revoked and squatter's password no longer works.
+    const squatterMe = await request(claimApp)
+      .get("/api/v1/auth/me")
+      .set("Cookie", squatterCookie);
+    expect(squatterMe.status).toBe(401);
+
+    const squatterLogin = await request(claimApp)
+      .post("/api/v1/auth/login")
+      .send({
+        email: "victim@auth-test.example",
+        password: "SquatterPassword123",
+      });
+    expect(squatterLogin.status).toBe(401);
+
+    // Victim's new session works and DB reflects cleared passwordHash + consumed tokens.
+    const victimMe = await request(claimApp)
+      .get("/api/v1/auth/me")
+      .set("Cookie", victimCookie);
+    expect(victimMe.status).toBe(200);
+
+    const claimedDbUser = await prisma.user.findUnique({
+      where: { email: "victim@auth-test.example" },
+      select: {
+        passwordHash: true,
+        googleSub: true,
+        tokenVersion: true,
+        fullName: true,
+        phone: true,
+      },
+    });
+    expect(claimedDbUser).toEqual({
+      passwordHash: null,
+      googleSub: "google-sub-victim",
+      tokenVersion: 1,
+      fullName: "Victim Google Name",
+      phone: null,
+    });
+
+    const remainingOpenTokens = await prisma.verificationToken.count({
+      where: {
+        email: "victim@auth-test.example",
+        consumedAt: null,
+      },
+    });
+    expect(remainingOpenTokens).toBe(0);
+
+    // 4. Different googleSub for the same email returns 409 GOOGLE_ACCOUNT_CONFLICT.
+    const conflictRes = await request(claimApp)
+      .post("/api/v1/auth/google")
+      .send({ idToken: "conflict-google-token" });
+    expect(conflictRes.status).toBe(409);
+    expect(conflictRes.body.data.code).toBe("GOOGLE_ACCOUNT_CONFLICT");
+
+    // 5. OAuth-only user (passwordHash === null) can still request forgot-password and set a password.
+    claimOtps.length = 0;
+    const oauthForgotRes = await request(claimApp)
+      .post("/api/v1/auth/forgot-password")
+      .send({ email: "victim@auth-test.example" });
+    expect(oauthForgotRes.status).toBe(200);
+    const oauthResetCode = claimOtps.find(
+      (item) =>
+        item.email === "victim@auth-test.example" &&
+        item.purpose === "password_reset",
+    )?.code;
+    expect(oauthResetCode).toMatch(/^\d{6}$/);
+
+    const oauthResetRes = await request(claimApp)
+      .post("/api/v1/auth/reset-password")
+      .send({
+        email: "victim@auth-test.example",
+        code: oauthResetCode,
+        newPassword: "VictimNewPassword123",
+      });
+    expect(oauthResetRes.status).toBe(200);
+
+    const victimPasswordLogin = await request(claimApp)
+      .post("/api/v1/auth/login")
+      .send({
+        email: "victim@auth-test.example",
+        password: "VictimNewPassword123",
+      });
+    expect(victimPasswordLogin.status).toBe(200);
+
+    // 6. Verified local account preserves passwordHash & profile when linking Google.
+    const verifiedAgent = request.agent(claimApp);
+    const verifiedSignup = await verifiedAgent
+      .post("/api/v1/auth/signup")
+      .send({
+        fullName: "Verified Local User",
+        email: "verified.local@auth-test.example",
+        phone: "+20 100 555 0122",
+        password: "VerifiedPassword123",
+      });
+    expect(verifiedSignup.status).toBe(201);
+    const verifyOtp = [...claimOtps]
+      .reverse()
+      .find(
+        (item) =>
+          item.email === "verified.local@auth-test.example" &&
+          item.purpose === "email_verification",
+      )?.code;
+    expect(verifyOtp).toMatch(/^\d{6}$/);
+
+    const verifyOk = await verifiedAgent
+      .post("/api/v1/auth/verify-email")
+      .send({ code: verifyOtp });
+    expect(verifyOk.status).toBe(200);
+
+    const linkGoogleRes = await request(claimApp)
+      .post("/api/v1/auth/google")
+      .send({ idToken: "verified-local-google-token" });
+    expect(linkGoogleRes.status).toBe(200);
+    expect(linkGoogleRes.body.data.user).toMatchObject({
+      email: "verified.local@auth-test.example",
+      fullName: "Verified Local User",
+      phone: "+20 100 555 0122",
+      emailVerified: true,
+    });
+
+    const verifiedLoginStillWorks = await request(claimApp)
+      .post("/api/v1/auth/login")
+      .send({
+        email: "verified.local@auth-test.example",
+        password: "VerifiedPassword123",
+      });
+    expect(verifiedLoginStillWorks.status).toBe(200);
+  });
+
+  it("prevents concurrent OTP/reset double-consumption and concurrent resend cooldown bypass", async () => {
+    // 1. Concurrent verify-email consume.
+    const verifyAgent = request.agent(testApp);
+    const verifySignup = await verifyAgent.post("/api/v1/auth/signup").send({
+      fullName: "Concurrent Verify User",
+      email: "concurrent.verify@auth-test.example",
+      password: "StrongPassword123",
+    });
+    expect(verifySignup.status).toBe(201);
+    const verifyCode = getLatestOtp(
+      "concurrent.verify@auth-test.example",
+      "email_verification",
+    );
+
+    const [verifyResA, verifyResB] = await Promise.all([
+      verifyAgent.post("/api/v1/auth/verify-email").send({ code: verifyCode }),
+      verifyAgent.post("/api/v1/auth/verify-email").send({ code: verifyCode }),
+    ]);
+    const verifyStatuses = [verifyResA.status, verifyResB.status].sort(
+      (a, b) => a - b,
+    );
+    expect(verifyStatuses).toEqual([200, 400]);
+
+    // 2. Concurrent reset-password consume.
+    const forgotRes = await request(testApp)
+      .post("/api/v1/auth/forgot-password")
+      .send({ email: "concurrent.verify@auth-test.example" });
+    expect(forgotRes.status).toBe(200);
+    const resetCode = getLatestOtp(
+      "concurrent.verify@auth-test.example",
+      "password_reset",
+    );
+
+    const [resetResA, resetResB] = await Promise.all([
+      request(testApp).post("/api/v1/auth/reset-password").send({
+        email: "concurrent.verify@auth-test.example",
+        code: resetCode,
+        newPassword: "NewPassword123",
+      }),
+      request(testApp).post("/api/v1/auth/reset-password").send({
+        email: "concurrent.verify@auth-test.example",
+        code: resetCode,
+        newPassword: "OtherPassword456",
+      }),
+    ]);
+    const resetStatuses = [resetResA.status, resetResB.status].sort(
+      (a, b) => a - b,
+    );
+    expect(resetStatuses[0]).toBe(200);
+    expect([400, 409]).toContain(resetStatuses[1]);
+
+    const resetUser = await prisma.user.findUnique({
+      where: { email: "concurrent.verify@auth-test.example" },
+      select: { tokenVersion: true },
+    });
+    expect(resetUser?.tokenVersion).toBe(1);
+
+    // 3. Concurrent verify-email/resend under cooldown (FOR UPDATE serialization).
+    const resendOtps: OtpDispatchPayload[] = [];
+    const cooldownApp = createApp({
+      nodeEnv: "test",
+      frontendOrigin: "http://localhost:3000",
+      enableRateLimit: false,
+      auth: {
+        otpResendCooldownMs: 60_000,
+        otpDispatcher: (payload) => {
+          resendOtps.push(payload);
+        },
+      },
+    });
+
+    const resendAgent = request.agent(cooldownApp);
+    const resendSignup = await resendAgent.post("/api/v1/auth/signup").send({
+      fullName: "Concurrent Resend User",
+      email: "concurrent.resend@auth-test.example",
+      password: "StrongPassword123",
+    });
+    expect(resendSignup.status).toBe(201);
+    resendOtps.length = 0;
+
+    // Backdate signup OTP so cooldown has elapsed before firing concurrent resends.
+    await prisma.verificationToken.updateMany({
+      where: {
+        email: "concurrent.resend@auth-test.example",
+        purpose: "email_verification",
+      },
+      data: { createdAt: new Date(Date.now() - 120_000) },
+    });
+
+    const [resendA, resendB] = await Promise.all([
+      resendAgent.post("/api/v1/auth/verify-email/resend"),
+      resendAgent.post("/api/v1/auth/verify-email/resend"),
+    ]);
+    const resendStatuses = [resendA.status, resendB.status].sort(
+      (a, b) => a - b,
+    );
+    expect(resendStatuses).toEqual([200, 429]);
+    expect(resendOtps).toHaveLength(1);
+
+    const activeVerifyTokens = await prisma.verificationToken.count({
+      where: {
+        email: "concurrent.resend@auth-test.example",
+        purpose: "email_verification",
+        consumedAt: null,
+      },
+    });
+    expect(activeVerifyTokens).toBe(1);
+  });
+
+  it("enforces atomic silent cooldown on forgot-password and enforces lockout & expiry on reset-password", async () => {
+    const forgotOtps: OtpDispatchPayload[] = [];
+    const cooldownApp = createApp({
+      nodeEnv: "test",
+      frontendOrigin: "http://localhost:3000",
+      enableRateLimit: false,
+      auth: {
+        otpResendCooldownMs: 60_000,
+        otpDispatcher: (payload) => {
+          forgotOtps.push(payload);
+        },
+      },
+    });
+
+    const signupRes = await request(cooldownApp)
+      .post("/api/v1/auth/signup")
+      .send({
+        fullName: "Forgot Cooldown User",
+        email: "forgot.cooldown@auth-test.example",
+        password: "StrongPassword123",
+      });
+    expect(signupRes.status).toBe(201);
+    forgotOtps.length = 0;
+
+    // Concurrent + sequential forgot-password calls within cooldown return generic 200
+    // but only dispatch a single OTP and keep a single active token.
+    const [forgotA, forgotB] = await Promise.all([
+      request(cooldownApp)
+        .post("/api/v1/auth/forgot-password")
+        .send({ email: "forgot.cooldown@auth-test.example" }),
+      request(cooldownApp)
+        .post("/api/v1/auth/forgot-password")
+        .send({ email: "forgot.cooldown@auth-test.example" }),
+    ]);
+    const forgotC = await request(cooldownApp)
+      .post("/api/v1/auth/forgot-password")
+      .send({ email: "forgot.cooldown@auth-test.example" });
+    const missingForgot = await request(cooldownApp)
+      .post("/api/v1/auth/forgot-password")
+      .send({ email: "missing.cooldown@auth-test.example" });
+
+    expect(forgotA.status).toBe(200);
+    expect(forgotB.status).toBe(200);
+    expect(forgotC.status).toBe(200);
+    expect(forgotA.body).toEqual(missingForgot.body);
+    expect(forgotC.body).toEqual(missingForgot.body);
+    expect(forgotOtps).toHaveLength(1);
+
+    const activeResetTokens = await prisma.verificationToken.count({
+      where: {
+        email: "forgot.cooldown@auth-test.example",
+        purpose: "password_reset",
+        consumedAt: null,
+      },
+    });
+    expect(activeResetTokens).toBe(1);
+
+    const validResetOtp = forgotOtps[0]?.code ?? "";
+    const wrongResetOtp = validResetOtp === "000000" ? "111111" : "000000";
+
+    // Exhaust 5 wrong attempts -> 429 OTP_MAX_ATTEMPTS_EXCEEDED even for valid code.
+    for (let i = 0; i < 4; i += 1) {
+      const wrongRes = await request(cooldownApp)
+        .post("/api/v1/auth/reset-password")
+        .send({
+          email: "forgot.cooldown@auth-test.example",
+          code: wrongResetOtp,
+          newPassword: "NewPassword123",
+        });
+      expect(wrongRes.status).toBe(400);
+      expect(wrongRes.body.data.code).toBe("INVALID_OR_EXPIRED_CODE");
+    }
+
+    const lockoutRes = await request(cooldownApp)
+      .post("/api/v1/auth/reset-password")
+      .send({
+        email: "forgot.cooldown@auth-test.example",
+        code: wrongResetOtp,
+        newPassword: "NewPassword123",
+      });
+    expect(lockoutRes.status).toBe(429);
+    expect(lockoutRes.body.data.code).toBe("OTP_MAX_ATTEMPTS_EXCEEDED");
+
+    const blockedValidRes = await request(cooldownApp)
+      .post("/api/v1/auth/reset-password")
+      .send({
+        email: "forgot.cooldown@auth-test.example",
+        code: validResetOtp,
+        newPassword: "NewPassword123",
+      });
+    expect(blockedValidRes.status).toBe(429);
+    expect(blockedValidRes.body.data.code).toBe("OTP_MAX_ATTEMPTS_EXCEEDED");
+
+    // Issue a fresh reset token after cooldown window elapses, then expire it.
+    await prisma.verificationToken.updateMany({
+      where: {
+        email: "forgot.cooldown@auth-test.example",
+        purpose: "password_reset",
+      },
+      data: { createdAt: new Date(Date.now() - 120_000) },
+    });
+
+    const afterCooldownForgot = await request(cooldownApp)
+      .post("/api/v1/auth/forgot-password")
+      .send({ email: "forgot.cooldown@auth-test.example" });
+    expect(afterCooldownForgot.status).toBe(200);
+    expect(forgotOtps).toHaveLength(2);
+    const freshResetOtp = forgotOtps[1]?.code ?? "";
+
+    await prisma.verificationToken.updateMany({
+      where: {
+        email: "forgot.cooldown@auth-test.example",
+        purpose: "password_reset",
+        consumedAt: null,
+      },
+      data: { expiresAt: new Date(Date.now() - 1_000) },
+    });
+
+    const expiredResetRes = await request(cooldownApp)
+      .post("/api/v1/auth/reset-password")
+      .send({
+        email: "forgot.cooldown@auth-test.example",
+        code: freshResetOtp,
+        newPassword: "NewPassword123",
+      });
+    expect(expiredResetRes.status).toBe(400);
+    expect(expiredResetRes.body.data.code).toBe("INVALID_OR_EXPIRED_CODE");
+  });
+
+  it("enforces 72-byte UTF-8 password limit across auth and account password routes", async () => {
+    const over72BytePassword = `A1${"é".repeat(36)}`; // 38 chars, 74 UTF-8 bytes
+    const exact72BytePassword = `A1${"é".repeat(35)}`; // 37 chars, 72 UTF-8 bytes
+
+    expect(over72BytePassword.length).toBeLessThan(72);
+    expect(Buffer.byteLength(over72BytePassword, "utf8")).toBe(74);
+    expect(Buffer.byteLength(exact72BytePassword, "utf8")).toBe(72);
+
+    const signupOver = await request(testApp).post("/api/v1/auth/signup").send({
+      fullName: "Byte Limit User",
+      email: "bytelimit@auth-test.example",
+      password: over72BytePassword,
+    });
+    expect(signupOver.status).toBe(400);
+    expect(signupOver.body.data.code).toBe("VALIDATION_ERROR");
+    expect(signupOver.body.data.fields.password).toBeDefined();
+
+    const signupExact = await request(testApp)
+      .post("/api/v1/auth/signup")
+      .send({
+        fullName: "Byte Limit User",
+        email: "bytelimit@auth-test.example",
+        password: exact72BytePassword,
+      });
+    expect(signupExact.status).toBe(201);
+    const cookiePair = extractCookiePair(findAuthCookieHeader(signupExact));
+
+    const loginOver = await request(testApp).post("/api/v1/auth/login").send({
+      email: "bytelimit@auth-test.example",
+      password: over72BytePassword,
+    });
+    expect(loginOver.status).toBe(400);
+    expect(loginOver.body.data.code).toBe("VALIDATION_ERROR");
+
+    const loginExact = await request(testApp).post("/api/v1/auth/login").send({
+      email: "bytelimit@auth-test.example",
+      password: exact72BytePassword,
+    });
+    expect(loginExact.status).toBe(200);
+
+    const resetOver = await request(testApp)
+      .post("/api/v1/auth/reset-password")
+      .send({
+        email: "bytelimit@auth-test.example",
+        code: "123456",
+        newPassword: over72BytePassword,
+      });
+    expect(resetOver.status).toBe(400);
+    expect(resetOver.body.data.code).toBe("VALIDATION_ERROR");
+
+    const changeCurrentOver = await request(testApp)
+      .post("/api/v1/account/change-password")
+      .set("Cookie", cookiePair)
+      .send({
+        currentPassword: over72BytePassword,
+        newPassword: "ValidNewPassword123",
+      });
+    expect(changeCurrentOver.status).toBe(400);
+    expect(changeCurrentOver.body.data.code).toBe("VALIDATION_ERROR");
+
+    const changeNewOver = await request(testApp)
+      .post("/api/v1/account/change-password")
+      .set("Cookie", cookiePair)
+      .send({
+        currentPassword: exact72BytePassword,
+        newPassword: over72BytePassword,
+      });
+    expect(changeNewOver.status).toBe(400);
+    expect(changeNewOver.body.data.code).toBe("VALIDATION_ERROR");
+  });
+
+  it("honors rememberMe cookie persistence flags on login", async () => {
+    const signupRes = await request(testApp).post("/api/v1/auth/signup").send({
+      fullName: "Remember Me User",
+      email: "remember@auth-test.example",
+      password: "StrongPassword123",
+    });
+    expect(signupRes.status).toBe(201);
+
+    const sessionLogin = await request(testApp)
+      .post("/api/v1/auth/login")
+      .send({
+        email: "remember@auth-test.example",
+        password: "StrongPassword123",
+        rememberMe: false,
+      });
+    expect(sessionLogin.status).toBe(200);
+    const sessionCookie = findAuthCookieHeader(sessionLogin);
+    expect(sessionCookie).toMatch(/HttpOnly/i);
+    expect(sessionCookie).toMatch(/SameSite=Lax/i);
+    expect(sessionCookie).toMatch(/Path=\//i);
+    expect(sessionCookie).not.toMatch(/Max-Age=/i);
+    expect(sessionCookie).not.toMatch(/Expires=/i);
+
+    const persistentLogin = await request(testApp)
+      .post("/api/v1/auth/login")
+      .send({
+        email: "remember@auth-test.example",
+        password: "StrongPassword123",
+        rememberMe: true,
+      });
+    expect(persistentLogin.status).toBe(200);
+    const persistentCookie = findAuthCookieHeader(persistentLogin);
+    expect(persistentCookie).toMatch(/Max-Age=/i);
+
+    const defaultLogin = await request(testApp)
+      .post("/api/v1/auth/login")
+      .send({
+        email: "remember@auth-test.example",
+        password: "StrongPassword123",
+      });
+    expect(defaultLogin.status).toBe(200);
+    const defaultCookie = findAuthCookieHeader(defaultLogin);
+    expect(defaultCookie).toMatch(/Max-Age=/i);
+  });
+
+  it("enforces trust proxy and per-account rate limiting across rotated IPs and safely handles malformed email bodies", async () => {
+    const perAccountApp = createApp({
+      nodeEnv: "test",
+      frontendOrigin: "http://localhost:3000",
+      trustProxy: 1,
+      enableRateLimit: true,
+      rateLimit: {
+        windowMs: 60_000,
+        baselineLimit: 200,
+        authMutationLimit: 50,
+        accountAuthMutationLimit: 2,
+        otpLimit: 50,
+        accountOtpLimit: 2,
+      },
+      auth: {
+        otpResendCooldownMs: 0,
+        otpDispatcher: () => {},
+      },
+    });
+
+    // 1. Login per-email limit across rotated X-Forwarded-For IPs & mixed casing.
+    const loginVariants = [
+      "Target@Auth-Test.Example",
+      "  target@auth-test.example  ",
+      "TARGET@AUTH-TEST.EXAMPLE",
+    ];
+    for (let i = 0; i < 2; i += 1) {
+      const res = await request(perAccountApp)
+        .post("/api/v1/auth/login")
+        .set("X-Forwarded-For", `203.0.113.${i + 1}`)
+        .send({
+          email: loginVariants[i],
+          password: "WrongPassword123",
+        });
+      expect(res.status).toBe(401);
+    }
+    const loginBlocked = await request(perAccountApp)
+      .post("/api/v1/auth/login")
+      .set("X-Forwarded-For", "203.0.113.99")
+      .send({
+        email: loginVariants[2],
+        password: "WrongPassword123",
+      });
+    expect(loginBlocked.status).toBe(429);
+    expect(loginBlocked.body.data.code).toBe("RATE_LIMIT_EXCEEDED");
+
+    // 2. Forgot-password & reset-password per-email limit across rotated IPs.
+    for (let i = 0; i < 2; i += 1) {
+      const res = await request(perAccountApp)
+        .post("/api/v1/auth/forgot-password")
+        .set("X-Forwarded-For", `198.51.100.${i + 1}`)
+        .send({ email: "forgot.limit@auth-test.example" });
+      expect(res.status).toBe(200);
+    }
+    const forgotBlocked = await request(perAccountApp)
+      .post("/api/v1/auth/forgot-password")
+      .set("X-Forwarded-For", "198.51.100.99")
+      .send({ email: "FORGOT.LIMIT@AUTH-TEST.EXAMPLE" });
+    expect(forgotBlocked.status).toBe(429);
+    expect(forgotBlocked.body.data.code).toBe("RATE_LIMIT_EXCEEDED");
+
+    for (let i = 0; i < 2; i += 1) {
+      const res = await request(perAccountApp)
+        .post("/api/v1/auth/reset-password")
+        .set("X-Forwarded-For", `198.51.100.${i + 10}`)
+        .send({
+          email: "reset.limit@auth-test.example",
+          code: "123456",
+          newPassword: "StrongPassword123",
+        });
+      expect(res.status).toBe(400);
+    }
+    const resetBlocked = await request(perAccountApp)
+      .post("/api/v1/auth/reset-password")
+      .set("X-Forwarded-For", "198.51.100.98")
+      .send({
+        email: "RESET.LIMIT@AUTH-TEST.EXAMPLE",
+        code: "123456",
+        newPassword: "StrongPassword123",
+      });
+    expect(resetBlocked.status).toBe(429);
+    expect(resetBlocked.body.data.code).toBe("RATE_LIMIT_EXCEEDED");
+
+    // 3. Signup per-email limit & authenticated verify-email / resend per-user limit across rotated IPs.
+    const signupRes = await request(perAccountApp)
+      .post("/api/v1/auth/signup")
+      .set("X-Forwarded-For", "192.0.2.1")
+      .send({
+        fullName: "OTP Limit User",
+        email: "otp.limit@auth-test.example",
+        password: "StrongPassword123",
+      });
+    expect(signupRes.status).toBe(201);
+    const otpCookie = extractCookiePair(findAuthCookieHeader(signupRes));
+
+    const dupSignup = await request(perAccountApp)
+      .post("/api/v1/auth/signup")
+      .set("X-Forwarded-For", "192.0.2.2")
+      .send({
+        fullName: "OTP Limit User",
+        email: "OTP.LIMIT@AUTH-TEST.EXAMPLE",
+        password: "StrongPassword123",
+      });
+    expect(dupSignup.status).toBe(409);
+
+    const signupBlocked = await request(perAccountApp)
+      .post("/api/v1/auth/signup")
+      .set("X-Forwarded-For", "192.0.2.3")
+      .send({
+        fullName: "OTP Limit User",
+        email: "otp.limit@auth-test.example",
+        password: "StrongPassword123",
+      });
+    expect(signupBlocked.status).toBe(429);
+
+    for (let i = 0; i < 2; i += 1) {
+      const res = await request(perAccountApp)
+        .post("/api/v1/auth/verify-email/resend")
+        .set("X-Forwarded-For", `192.0.2.${i + 10}`)
+        .set("Cookie", otpCookie);
+      expect(res.status).toBe(200);
+    }
+    const resendBlocked = await request(perAccountApp)
+      .post("/api/v1/auth/verify-email/resend")
+      .set("X-Forwarded-For", "192.0.2.99")
+      .set("Cookie", otpCookie);
+    expect(resendBlocked.status).toBe(429);
+
+    for (let i = 0; i < 2; i += 1) {
+      const res = await request(perAccountApp)
+        .post("/api/v1/auth/verify-email")
+        .set("X-Forwarded-For", `192.0.2.${i + 20}`)
+        .set("Cookie", otpCookie)
+        .send({ code: "000000" });
+      expect(res.status).toBe(400);
+    }
+    const verifyBlocked = await request(perAccountApp)
+      .post("/api/v1/auth/verify-email")
+      .set("X-Forwarded-For", "192.0.2.98")
+      .set("Cookie", otpCookie)
+      .send({ code: "000000" });
+    expect(verifyBlocked.status).toBe(429);
+
+    // 4. Malformed email bodies must never cause 500 inside pre-validation rate limiters.
+    const malformedPayloads = [
+      { email: { nested: true }, password: "StrongPassword123" },
+      { email: 12345, password: "StrongPassword123" },
+      { email: ["array@auth-test.example"], password: "StrongPassword123" },
+      {
+        email: `${"a".repeat(500)}@auth-test.example`,
+        password: "StrongPassword123",
+      },
+    ];
+    for (let i = 0; i < malformedPayloads.length; i += 1) {
+      const res = await request(perAccountApp)
+        .post("/api/v1/auth/login")
+        .set("X-Forwarded-For", `203.0.113.${150 + i}`)
+        .send(malformedPayloads[i]);
+      expect(res.status).toBe(400);
+      expect(res.body.data.code).toBe("VALIDATION_ERROR");
+    }
+
+    const arrayBodyRes = await request(perAccountApp)
+      .post("/api/v1/auth/login")
+      .set("X-Forwarded-For", "203.0.113.199")
+      .set("Content-Type", "application/json")
+      .send('["not-an-object"]');
+    expect(arrayBodyRes.status).toBe(400);
+    expect(arrayBodyRes.body.data.code).toBe("VALIDATION_ERROR");
+  });
+
+  it("logs sanitized server-side error metadata for production 5xx failures while returning generic HTTP error", async () => {
+    const prodErrorApp = createApp({
+      nodeEnv: "production",
+      frontendOrigin: "https://masar.example",
+      enableRateLimit: false,
+      registerExtraRoutes: (app) => {
+        app.post("/__test/prod-500", () => {
+          throw new Error("Database connection detail");
+        });
+      },
+    });
+
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const res = await request(prodErrorApp)
+        .post("/__test/prod-500?secret=top-secret-query")
+        .set("Cookie", `${env.COOKIE_NAME}=secret-cookie-token`)
+        .send({ password: "SuperSecretPassword123" });
+
+      expect(res.status).toBe(500);
+      expect(res.body).toEqual({
+        status: "error",
+        message: "Internal server error",
+        code: "INTERNAL_ERROR",
+      });
+      expect(res.body.stack).toBeUndefined();
+
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      const [label, metadata] = errorSpy.mock.calls[0] ?? [];
+      expect(label).toBe("Server error");
+      expect(metadata).toMatchObject({
+        method: "POST",
+        path: "/__test/prod-500",
+        statusCode: 500,
+        code: "INTERNAL_ERROR",
+        errorName: "Error",
+        message: "Database connection detail",
+      });
+      const serialized = JSON.stringify(metadata);
+      expect(serialized).not.toContain("top-secret-query");
+      expect(serialized).not.toContain("secret-cookie-token");
+      expect(serialized).not.toContain("SuperSecretPassword123");
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("normalizes whitespace-padded >320-char emails into the same canonical per-account rate-limit bucket", async () => {
+    const paddedLimitApp = createApp({
+      nodeEnv: "test",
+      frontendOrigin: "http://localhost:3000",
+      trustProxy: 1,
+      enableRateLimit: true,
+      rateLimit: {
+        windowMs: 60_000,
+        baselineLimit: 100,
+        authMutationLimit: 50,
+        accountAuthMutationLimit: 2,
+      },
+      auth: {
+        otpDispatcher: () => {},
+      },
+    });
+
+    const canonicalEmail = "padded.bucket@auth-test.example";
+    const paddedEmail = `${" ".repeat(350)}${canonicalEmail.toUpperCase()}${" ".repeat(40)}`;
+    expect(paddedEmail.length).toBeGreaterThan(320);
+
+    const first = await request(paddedLimitApp)
+      .post("/api/v1/auth/login")
+      .set("X-Forwarded-For", "203.0.113.201")
+      .send({ email: canonicalEmail, password: "WrongPassword123" });
+    expect(first.status).toBe(401);
+
+    const second = await request(paddedLimitApp)
+      .post("/api/v1/auth/login")
+      .set("X-Forwarded-For", "203.0.113.202")
+      .send({ email: paddedEmail, password: "WrongPassword123" });
+    expect(second.status).toBe(401);
+
+    const third = await request(paddedLimitApp)
+      .post("/api/v1/auth/login")
+      .set("X-Forwarded-For", "203.0.113.203")
+      .send({ email: paddedEmail, password: "WrongPassword123" });
+    expect(third.status).toBe(429);
+    expect(third.body.data.code).toBe("RATE_LIMIT_EXCEEDED");
+  });
+
+  it("avoids user/token lock-order deadlocks on concurrent resend+verify and forgot+reset and maps P2034/40P01 to 409", async () => {
+    // 1. Concurrent resend + verify-email must never deadlock (500).
+    const verifyAgent = request.agent(testApp);
+    const signupRes = await verifyAgent.post("/api/v1/auth/signup").send({
+      fullName: "Lock Order User",
+      email: "lock.order@auth-test.example",
+      password: "StrongPassword123",
+    });
+    expect(signupRes.status).toBe(201);
+    const verifyCode = getLatestOtp(
+      "lock.order@auth-test.example",
+      "email_verification",
+    );
+
+    const [resendRes, verifyRes] = await Promise.all([
+      verifyAgent.post("/api/v1/auth/verify-email/resend"),
+      verifyAgent.post("/api/v1/auth/verify-email").send({ code: verifyCode }),
+    ]);
+    expect(resendRes.status).not.toBe(500);
+    expect(verifyRes.status).not.toBe(500);
+    expect([200, 400, 409, 429]).toContain(resendRes.status);
+    expect([200, 400, 409, 429]).toContain(verifyRes.status);
+
+    // 2. Concurrent forgot-password + reset-password must never deadlock (500).
+    const forgotSetup = await request(testApp)
+      .post("/api/v1/auth/forgot-password")
+      .send({ email: "lock.order@auth-test.example" });
+    expect(forgotSetup.status).toBe(200);
+    const resetCode = getLatestOtp(
+      "lock.order@auth-test.example",
+      "password_reset",
+    );
+
+    const [forgotRace, resetRace] = await Promise.all([
+      request(testApp)
+        .post("/api/v1/auth/forgot-password")
+        .send({ email: "lock.order@auth-test.example" }),
+      request(testApp).post("/api/v1/auth/reset-password").send({
+        email: "lock.order@auth-test.example",
+        code: resetCode,
+        newPassword: "UpdatedPassword123",
+      }),
+    ]);
+    expect(forgotRace.status).toBe(200);
+    expect(resetRace.status).not.toBe(500);
+    expect([200, 400, 409]).toContain(resetRace.status);
+
+    // 3. Error middleware maps Prisma P2034 and PostgreSQL 40P01 to retryable 409 CONCURRENT_CONFLICT.
+    const conflictApp = createApp({
+      nodeEnv: "production",
+      frontendOrigin: "https://masar.example",
+      enableRateLimit: false,
+      registerExtraRoutes: (app) => {
+        app.get("/__test/p2034", () => {
+          const err = new Error("Transaction write conflict") as Error & {
+            code: string;
+          };
+          err.code = "P2034";
+          throw err;
+        });
+        app.get("/__test/deadlock", () => {
+          const err = new Error("deadlock detected") as Error & {
+            code: string;
+          };
+          err.code = "40P01";
+          throw err;
+        });
+      },
+    });
+
+    const p2034Res = await request(conflictApp).get("/__test/p2034");
+    expect(p2034Res.status).toBe(409);
+    expect(p2034Res.body).toEqual({
+      status: "fail",
+      data: {
+        code: "CONCURRENT_CONFLICT",
+        message: "Request conflicted with a concurrent update. Please retry.",
+      },
+    });
+
+    const deadlockRes = await request(conflictApp).get("/__test/deadlock");
+    expect(deadlockRes.status).toBe(409);
+    expect(deadlockRes.body.data.code).toBe("CONCURRENT_CONFLICT");
+  });
+
+  it("rejects placeholder/low-entropy OTP_PEPPER in production and trust-all or oversized TRUST_PROXY settings", () => {
+    const baseProdEnv = {
+      NODE_ENV: "production",
+      PORT: "4000",
+      DATABASE_URL: "postgresql://postgres:postgres@localhost:5432/masar",
+      FRONTEND_ORIGIN: "https://masar.example",
+      JWT_SECRET: "prod-jwt-secret-that-is-at-least-32-characters",
+    };
+
+    const invalidProductionPeppers = [
+      "replace-with-at-least-32-random-otp-pepper-characters",
+      "REPLACE-WITH-MY-CUSTOM-SECRET-VALUE-1234567890",
+      "masar-dev-test-only-otp-pepper-replace-in-production-32b",
+      "a".repeat(40),
+    ];
+
+    for (const pepper of invalidProductionPeppers) {
+      expect(
+        envSchema.safeParse({
+          ...baseProdEnv,
+          OTP_PEPPER: pepper,
+        }).success,
+      ).toBe(false);
+    }
+
+    expect(() => parseTrustProxyValue("0.0.0.0/0")).toThrow();
+    expect(() => parseTrustProxyValue("::/0")).toThrow();
+    expect(() => parseTrustProxyValue("loopback, 0.0.0.0/0")).toThrow();
+    expect(() => parseTrustProxyValue("11")).toThrow();
+    expect(() => parseTrustProxyValue("999")).toThrow();
+    expect(() => parseTrustProxyValue("999999999999999999999")).toThrow();
+    expect(() => parseTrustProxyValue(11)).toThrow();
+    expect(parseTrustProxyValue("10")).toBe(10);
+    expect(parseTrustProxyValue("::1/128")).toBe("::1/128");
+  });
+
+  it("handles concurrent first-time Google OAuth logins cleanly and rejects non-JSON 200 tokeninfo bodies with 401", async () => {
+    const clientId = "test-google-client-id.apps.googleusercontent.com";
+
+    // 1. Two concurrent first-time Google OAuth logins for the same new user both return 200 with same user ID.
+    const concurrentGoogleApp = createApp({
+      nodeEnv: "test",
+      frontendOrigin: "http://localhost:3000",
+      enableRateLimit: false,
+      auth: {
+        googleClientId: clientId,
+        verifyGoogleIdToken: async () => ({
+          sub: "google-sub-concurrent-first-time",
+          email: "concurrent.google@auth-test.example",
+          fullName: "Concurrent Google User",
+          emailVerified: true,
+        }),
+      },
+    });
+
+    const [firstGoogleRes, secondGoogleRes] = await Promise.all([
+      request(concurrentGoogleApp)
+        .post("/api/v1/auth/google")
+        .send({ idToken: "first-time-token" }),
+      request(concurrentGoogleApp)
+        .post("/api/v1/auth/google")
+        .send({ idToken: "first-time-token" }),
+    ]);
+
+    expect(firstGoogleRes.status).toBe(200);
+    expect(secondGoogleRes.status).toBe(200);
+    expect(firstGoogleRes.body.data.user.id).toBe(
+      secondGoogleRes.body.data.user.id,
+    );
+
+    // 2. Malformed non-JSON or null 200 responses from tokeninfo map to 401 INVALID_GOOGLE_TOKEN.
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = vi.fn(
+        async () =>
+          new Response("<html>not json</html>", {
+            status: 200,
+            headers: { "Content-Type": "text/html" },
+          }),
+      ) as typeof fetch;
+
+      await expect(
+        defaultGoogleIdTokenVerifier("malformed-html-token", clientId),
+      ).rejects.toMatchObject({
+        statusCode: 401,
+        code: "INVALID_GOOGLE_TOKEN",
+      });
+
+      globalThis.fetch = vi.fn(
+        async () =>
+          new Response("null", {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+      ) as typeof fetch;
+
+      await expect(
+        defaultGoogleIdTokenVerifier("null-json-token", clientId),
+      ).rejects.toMatchObject({
+        statusCode: 401,
+        code: "INVALID_GOOGLE_TOKEN",
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("surfaces 5xx on POST /api/v1/auth/logout during unexpected DB errors and does not log 501 fail responses via console.error", async () => {
+    const signupRes = await request(testApp).post("/api/v1/auth/signup").send({
+      fullName: "Logout DB Error User",
+      email: "logout.dberr@auth-test.example",
+      password: "StrongPassword123",
+    });
+    expect(signupRes.status).toBe(201);
+    const cookiePair = extractCookiePair(findAuthCookieHeader(signupRes));
+
+    const findUniqueSpy = vi
+      .spyOn(prisma.user, "findUnique")
+      .mockRejectedValueOnce(new Error("Simulated PostgreSQL outage"));
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const outageLogoutRes = await request(testApp)
+        .post("/api/v1/auth/logout")
+        .set("Cookie", cookiePair);
+      expect(outageLogoutRes.status).toBe(500);
+      expect(outageLogoutRes.body.status).toBe("error");
+      expect(outageLogoutRes.body.code).toBe("INTERNAL_ERROR");
+
+      errorSpy.mockClear();
+      warnSpy.mockClear();
+
+      // Expected 501 GOOGLE_AUTH_NOT_CONFIGURED (jsendStatus: "fail") must not invoke console.error stack logging.
+      const unconfiguredRes = await request(testApp)
+        .post("/api/v1/auth/google")
+        .send({ idToken: "dummy-token" });
+      expect(unconfiguredRes.status).toBe(501);
+      expect(unconfiguredRes.body.data.code).toBe("GOOGLE_AUTH_NOT_CONFIGURED");
+      expect(errorSpy).not.toHaveBeenCalled();
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      findUniqueSpy.mockRestore();
+      errorSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
   });
 });
