@@ -183,4 +183,54 @@ describe("BE-003 pricing.service unit tests", () => {
       }),
     ).toThrow(/Positive integer hours/);
   });
+
+  it("calculates fixed package + onDemand parity with premium and ignores vehicleModel delta", () => {
+    const quote = calculateVehicleFare({
+      service: "pointToPoint",
+      timing: "onDemand",
+      pickupLocation: "Downtown Cairo",
+      dropoffLocation: "Giza Pyramids",
+      packageId: "pyramids",
+      vehicleClass: luxurySedan,
+      vehicleModel: { priceDeltaCents: 2500 },
+    });
+
+    expect(quote).toEqual({
+      pricingKind: "fixedPackage",
+      packageId: "pyramids",
+      currency: "USD",
+      fareCents: 12000 + 5500 + ON_DEMAND_PREMIUM_CENTS,
+      breakdown: {
+        baseCents: 12000,
+        routeFactorCents: 0,
+        packageSupplementCents: 5500,
+        onDemandPremiumCents: ON_DEMAND_PREMIUM_CENTS,
+        modelDeltaCents: 0,
+        totalCents: 12000 + 5500 + ON_DEMAND_PREMIUM_CENTS,
+      },
+    });
+  });
+
+  it("computes exact safe integer cents for max-hour (72h) hourly bookings", () => {
+    const scheduled72h = calculateVehicleFare({
+      service: "hourly",
+      timing: "scheduled",
+      pickupLocation: "New Cairo",
+      hours: 72,
+      vehicleClass: executiveSuv,
+      vehicleModel: { priceDeltaCents: 3000 },
+    });
+    expect(scheduled72h.fareCents).toBe(8500 * 72 + 3000);
+    expect(Number.isSafeInteger(scheduled72h.fareCents)).toBe(true);
+
+    const onDemand72h = calculateVehicleFare({
+      service: "hourly",
+      timing: "onDemand",
+      pickupLocation: "New Cairo",
+      hours: 72,
+      vehicleClass: executiveSuv,
+    });
+    expect(onDemand72h.fareCents).toBe(8500 * 72 + ON_DEMAND_PREMIUM_CENTS);
+    expect(Number.isSafeInteger(onDemand72h.fareCents)).toBe(true);
+  });
 });
