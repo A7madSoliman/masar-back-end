@@ -5,6 +5,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { PrismaClient } from "../src/generated/prisma/client.js";
+import {
+  parseReceiptReferenceSequence,
+  parseTripReferenceSequence,
+} from "../src/utils/references.js";
 import type {
   BookingService,
   BookingTiming,
@@ -747,7 +751,30 @@ async function main(prisma: PrismaClient, devPassword: string): Promise<void> {
     },
   ];
 
+  const referenceCounterValues = new Map<string, number>();
+  const trackReferenceCounter = (
+    parsed: { scope: string; value: number } | null,
+    sourceReference: string,
+  ): void => {
+    if (!parsed) {
+      throw new Error(
+        `Seeded reference has an invalid format: ${sourceReference}`,
+      );
+    }
+    const existing = referenceCounterValues.get(parsed.scope) ?? 0;
+    referenceCounterValues.set(parsed.scope, Math.max(existing, parsed.value));
+  };
+
   for (const item of tripsData) {
+    trackReferenceCounter(
+      parseTripReferenceSequence(item.reference),
+      item.reference,
+    );
+    trackReferenceCounter(
+      parseReceiptReferenceSequence(item.receiptReference),
+      item.receiptReference,
+    );
+
     const bookedAt = new Date(item.bookedAt);
     const scheduledAt = new Date(item.scheduledAt);
     const vehicleClassId = classIdBySlug.get(item.vehicleClassSlug);
@@ -863,6 +890,18 @@ async function main(prisma: PrismaClient, devPassword: string): Promise<void> {
         },
       },
     });
+  }
+
+  // Keep deterministic reference counters ahead of every seeded trip/receipt
+  // reference so a fresh database never collides with subsequent bookings.
+  for (const [scope, value] of referenceCounterValues) {
+    await prisma.$executeRaw`
+      INSERT INTO "reference_counters" ("scope", "value", "updated_at")
+      VALUES (${scope}, ${value}, NOW())
+      ON CONFLICT ("scope") DO UPDATE
+      SET "value" = GREATEST("reference_counters"."value", EXCLUDED."value"),
+          "updated_at" = NOW()
+    `;
   }
 
   console.log("MASAR seed complete.");

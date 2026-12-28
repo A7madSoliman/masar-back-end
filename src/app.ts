@@ -32,6 +32,8 @@ export interface CreateAppOptions {
     accountAuthMutationLimit?: number;
     otpLimit?: number;
     accountOtpLimit?: number;
+    bookingHoldLimit?: number;
+    bookingPaymentLimit?: number;
   };
   auth?: {
     cookieName?: string;
@@ -46,6 +48,7 @@ export interface CreateAppOptions {
   booking?: {
     now?: () => Date;
     holdTtlMs?: number;
+    maxActiveHoldsPerActor?: number;
     paymentGateway?: PaymentGateway;
     allowPaymentSimulation?: boolean;
   };
@@ -128,11 +131,16 @@ export function createApp(options: CreateAppOptions = {}): Express {
     createBookingRouter({
       now: options.booking?.now,
       holdTtlMs: options.booking?.holdTtlMs,
+      maxActiveHoldsPerActor: options.booking?.maxActiveHoldsPerActor,
       cookieName: options.auth?.cookieName,
       jwtSecret: options.auth?.jwtSecret,
       paymentGateway: options.booking?.paymentGateway,
       allowPaymentSimulation:
         options.booking?.allowPaymentSimulation ?? !isProduction,
+      enableRateLimit: shouldEnableRateLimit,
+      rateLimitWindowMs: options.rateLimit?.windowMs,
+      bookingHoldLimit: options.rateLimit?.bookingHoldLimit,
+      bookingPaymentLimit: options.rateLimit?.bookingPaymentLimit,
     }),
   );
 

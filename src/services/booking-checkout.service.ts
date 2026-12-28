@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { env } from "../config/env.js";
 import { prisma } from "../config/prisma.js";
 import type { Prisma } from "../generated/prisma/client.js";
@@ -14,8 +15,11 @@ import type {
 import { AppError } from "../utils/app-error.js";
 import {
   createGuestHoldToken,
-  generateReceiptReference,
-  generateTripReference,
+  formatReceiptReference,
+  formatTripReference,
+  MAX_REFERENCE_SEQUENCE,
+  receiptReferenceCounterScope,
+  tripReferenceCounterScope,
   verifyGuestHoldToken,
 } from "../utils/references.js";
 import type { CreateBookingHoldBody } from "../validators/booking.validator.js";
@@ -26,13 +30,16 @@ import {
 } from "./booking-quote.service.js";
 import {
   createSimulatedPaymentGateway,
+  type PaymentChargeResult,
   type PaymentGateway,
   type PaymentMethodInput,
   type SafeCardMetadata,
 } from "./payment-gateway.service.js";
 
 export const DEFAULT_HOLD_TTL_MS = 10 * 60 * 1000;
-const MAX_REFERENCE_RETRIES = 3;
+export const IN_FLIGHT_HOLD_GRACE_MS = 2 * 60 * 1000;
+export const MAX_ACTIVE_HOLDS_PER_ACTOR = 5;
+const PENDING_PAYMENT_PROVIDER = "pending";
 
 export interface BookingActor {
   userId: string | null;
@@ -175,6 +182,7 @@ export interface CheckoutHoldHttpResult {
 export interface BookingCheckoutServiceOptions {
   now?: () => Date;
   holdTtlMs?: number;
+  maxActiveHoldsPerActor?: number;
   jwtSecret?: string;
   paymentGateway?: PaymentGateway;
   allowPaymentSimulation?: boolean;
@@ -291,6 +299,7 @@ const PAYMENT_DTO_SELECT = {
   status: true,
   provider: true,
   providerReference: true,
+  requestFingerprint: true,
   paidAt: true,
 } satisfies Prisma.PaymentSelect;
 
@@ -377,6 +386,40 @@ function getPrismaErrorCode(err: unknown): string | null {
   return typeof code === "string" ? code : null;
 }
 
+function createHoldNotFoundError(): AppError {
+  return new AppError({
+    statusCode: 404,
+    code: "HOLD_NOT_FOUND",
+    message: "Booking hold was not found",
+  });
+}
+
+function createIdempotencyConflictError(message: string): AppError {
+  return new AppError({
+    statusCode: 409,
+    code: "IDEMPOTENCY_CONFLICT",
+    message,
+  });
+}
+
+function createPaymentInProgressError(): AppError {
+  return new AppError({
+    statusCode: 409,
+    code: "PAYMENT_IN_PROGRESS",
+    message:
+      "A payment for this booking hold is already in progress; retry shortly",
+  });
+}
+
+function createReferenceExhaustedError(): AppError {
+  return new AppError({
+    statusCode: 503,
+    jsendStatus: "error",
+    code: "CHECKOUT_REFERENCE_EXHAUSTED",
+    message: "Unable to generate unique booking references",
+  });
+}
+
 function isSameHoldOwner(
   hold: { id: string; userId: string | null; contactEmail: string },
   actor: BookingActor,
@@ -396,18 +439,155 @@ function isSameHoldOwner(
   );
 }
 
-function assertHoldOwnership(
-  hold: { id: string; userId: string | null; contactEmail: string },
-  actor: BookingActor,
-  jwtSecret: string,
-): void {
-  if (!isSameHoldOwner(hold, actor, jwtSecret)) {
-    throw new AppError({
-      statusCode: 403,
-      code: "HOLD_FORBIDDEN",
-      message: "You do not have permission to access this booking hold",
-    });
+/**
+ * Canonical SHA-256 fingerprint of the caller-controlled checkout payload
+ * (hold, normalized payment metadata, hashed payment token, simulated outcome).
+ * Raw payment tokens are never embedded in the fingerprint input or storage.
+ */
+export function buildCheckoutRequestFingerprint(
+  input: CheckoutHoldInput,
+): string {
+  const paymentMethod = input.paymentMethod;
+  const canonical = {
+    holdId: input.holdId,
+    paymentMethod: paymentMethod
+      ? {
+          type: paymentMethod.type ?? "card",
+          brand: paymentMethod.brand?.trim().toLowerCase() ?? null,
+          last4: paymentMethod.last4?.trim() ?? null,
+          tokenHash: paymentMethod.token
+            ? crypto
+                .createHash("sha256")
+                .update(paymentMethod.token.trim())
+                .digest("hex")
+            : null,
+        }
+      : null,
+    simulateOutcome: input.simulateOutcome ?? null,
+  };
+
+  return crypto
+    .createHash("sha256")
+    .update(JSON.stringify(canonical))
+    .digest("hex");
+}
+
+function constantTimeStringEquals(left: string, right: string): boolean {
+  const leftBuffer = Buffer.from(left, "utf8");
+  const rightBuffer = Buffer.from(right, "utf8");
+  if (leftBuffer.length !== rightBuffer.length) {
+    return false;
   }
+  return crypto.timingSafeEqual(leftBuffer, rightBuffer);
+}
+
+interface PrismaP2002Details {
+  constraintNames: string[];
+}
+
+function extractP2002Details(err: unknown): PrismaP2002Details | null {
+  if (getPrismaErrorCode(err) !== "P2002") {
+    return null;
+  }
+
+  const names = new Set<string>();
+  const record = err as { meta?: unknown };
+  const meta = record.meta;
+  if (typeof meta === "object" && meta !== null) {
+    const metaRecord = meta as Record<string, unknown>;
+    if (Array.isArray(metaRecord.target)) {
+      for (const item of metaRecord.target) {
+        if (typeof item === "string") {
+          names.add(item);
+        }
+      }
+    } else if (typeof metaRecord.target === "string") {
+      names.add(metaRecord.target);
+    }
+
+    const driverAdapterError = metaRecord.driverAdapterError;
+    if (typeof driverAdapterError === "object" && driverAdapterError !== null) {
+      const cause = (driverAdapterError as { cause?: unknown }).cause;
+      if (typeof cause === "object" && cause !== null) {
+        const constraint = (cause as { constraint?: unknown }).constraint;
+        if (typeof constraint === "object" && constraint !== null) {
+          const constraintRecord = constraint as {
+            index?: unknown;
+            name?: unknown;
+            fields?: unknown;
+          };
+          if (typeof constraintRecord.index === "string") {
+            names.add(constraintRecord.index);
+          }
+          if (typeof constraintRecord.name === "string") {
+            names.add(constraintRecord.name);
+          }
+          if (Array.isArray(constraintRecord.fields)) {
+            for (const field of constraintRecord.fields) {
+              if (typeof field === "string") {
+                names.add(field);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return { constraintNames: [...names] };
+}
+
+/**
+ * Maps Stage-1 unique-constraint races to domain-specific 409 responses:
+ * - `payments_idempotency_key_key` -> IDEMPOTENCY_CONFLICT
+ * - `payments_booking_hold_id_pending_key` -> PAYMENT_IN_PROGRESS
+ */
+export function resolveCheckoutP2002Error(err: unknown): AppError | null {
+  const details = extractP2002Details(err);
+  if (!details) {
+    return null;
+  }
+
+  const names = new Set(details.constraintNames);
+  if (
+    names.has("idempotency_key") ||
+    names.has("payments_idempotency_key_key")
+  ) {
+    return createIdempotencyConflictError(
+      "Idempotency-Key was already used by another checkout attempt",
+    );
+  }
+  if (
+    names.has("booking_hold_id") ||
+    names.has("payments_booking_hold_id_pending_key")
+  ) {
+    return createPaymentInProgressError();
+  }
+  return null;
+}
+
+async function lockBookingHoldRow(
+  tx: Prisma.TransactionClient,
+  holdId: string,
+): Promise<void> {
+  await tx.$queryRaw<Array<{ id: string }>>`
+    SELECT id FROM booking_holds WHERE id = ${holdId}::uuid FOR UPDATE
+  `;
+}
+
+async function incrementReferenceCounter(
+  tx: Prisma.TransactionClient,
+  scope: string,
+): Promise<number> {
+  const rows = await tx.$queryRaw<Array<{ value: number }>>`
+    INSERT INTO "reference_counters" ("scope", "value", "updated_at")
+    VALUES (${scope}, 1, NOW())
+    ON CONFLICT ("scope") DO UPDATE
+    SET "value" = "reference_counters"."value" + 1,
+        "updated_at" = NOW()
+    RETURNING "value"
+  `;
+  return rows[0]?.value ?? 0;
 }
 
 function mapHoldToDto(hold: HoldWithRelationsRow, now: Date): BookingHoldDto {
@@ -547,33 +727,79 @@ function buildCheckoutResponseDto(
 type CheckoutTxOutcome =
   | { outcome: "created_success"; payload: CheckoutResponseDto }
   | { outcome: "replayed_success"; payload: CheckoutResponseDto }
+  | { outcome: "payment_in_progress" }
   | { outcome: "expired" }
+  | { outcome: "released" }
   | { outcome: "payment_failed"; failureMessage: string }
   | { outcome: "payment_cancelled"; failureMessage: string };
+
+type CheckoutStage1Result =
+  | { kind: "outcome"; outcome: CheckoutTxOutcome }
+  | {
+      kind: "proceed";
+      pendingPaymentId: string;
+      amountCents: number;
+      currency: string;
+    };
 
 function evaluateExistingPayment(
   existingPayment: ExistingPaymentRow,
   input: CheckoutHoldInput,
   actor: BookingActor,
   jwtSecret: string,
+  requestFingerprint: string,
 ): CheckoutTxOutcome {
   if (existingPayment.bookingHoldId !== input.holdId) {
-    throw new AppError({
-      statusCode: 409,
-      code: "IDEMPOTENCY_CONFLICT",
-      message: "Idempotency-Key was already used for a different booking hold",
-    });
+    throw createIdempotencyConflictError(
+      "Idempotency-Key was already used for a different booking hold",
+    );
   }
 
   if (
     !existingPayment.bookingHold ||
     !isSameHoldOwner(existingPayment.bookingHold, actor, jwtSecret)
   ) {
-    throw new AppError({
-      statusCode: 409,
-      code: "IDEMPOTENCY_CONFLICT",
-      message: "Idempotency-Key belongs to a different caller",
-    });
+    throw createIdempotencyConflictError(
+      "Idempotency-Key belongs to a different caller",
+    );
+  }
+
+  const storedFingerprint = existingPayment.requestFingerprint?.trim() ?? null;
+  const recordedCard = existingPayment.receipt
+    ? extractCardFromReceiptSnapshot(existingPayment.receipt.snapshotJson)
+    : null;
+
+  if (storedFingerprint !== null) {
+    if (!constantTimeStringEquals(storedFingerprint, requestFingerprint)) {
+      throw createIdempotencyConflictError(
+        "Idempotency-Key payload does not match original payment",
+      );
+    }
+  } else if (existingPayment.status === "succeeded") {
+    // Legacy/seeded rows have no stored fingerprint; fall back to the safe card
+    // metadata snapshot when available.
+    if (
+      input.paymentMethod?.last4 &&
+      recordedCard?.last4 &&
+      input.paymentMethod.last4 !== recordedCard.last4
+    ) {
+      throw createIdempotencyConflictError(
+        "Idempotency-Key payload does not match original payment",
+      );
+    }
+    if (
+      input.paymentMethod?.brand &&
+      recordedCard?.brand &&
+      input.paymentMethod.brand !== recordedCard.brand
+    ) {
+      throw createIdempotencyConflictError(
+        "Idempotency-Key payload does not match original payment",
+      );
+    }
+  }
+
+  if (existingPayment.status === "pending") {
+    return { outcome: "payment_in_progress" };
   }
 
   if (
@@ -581,32 +807,6 @@ function evaluateExistingPayment(
     existingPayment.trip &&
     existingPayment.receipt
   ) {
-    const recordedCard = extractCardFromReceiptSnapshot(
-      existingPayment.receipt.snapshotJson,
-    );
-    if (
-      input.paymentMethod?.last4 &&
-      recordedCard?.last4 &&
-      input.paymentMethod.last4 !== recordedCard.last4
-    ) {
-      throw new AppError({
-        statusCode: 409,
-        code: "IDEMPOTENCY_CONFLICT",
-        message: "Idempotency-Key payload does not match original payment",
-      });
-    }
-    if (
-      input.paymentMethod?.brand &&
-      recordedCard?.brand &&
-      input.paymentMethod.brand !== recordedCard.brand
-    ) {
-      throw new AppError({
-        statusCode: 409,
-        code: "IDEMPOTENCY_CONFLICT",
-        message: "Idempotency-Key payload does not match original payment",
-      });
-    }
-
     return {
       outcome: "replayed_success",
       payload: buildCheckoutResponseDto(
@@ -633,11 +833,9 @@ function evaluateExistingPayment(
     };
   }
 
-  throw new AppError({
-    statusCode: 409,
-    code: "IDEMPOTENCY_CONFLICT",
-    message: "A payment with this Idempotency-Key is already in progress",
-  });
+  throw createIdempotencyConflictError(
+    "A payment with this Idempotency-Key is already in progress",
+  );
 }
 
 function finalizeCheckoutOutcome(
@@ -648,11 +846,19 @@ function finalizeCheckoutOutcome(
       return { httpStatus: 201, data: txOutcome.payload };
     case "replayed_success":
       return { httpStatus: 200, data: txOutcome.payload };
+    case "payment_in_progress":
+      throw createPaymentInProgressError();
     case "expired":
       throw new AppError({
         statusCode: 410,
         code: "HOLD_EXPIRED",
         message: "Booking hold has expired; please create a new hold",
+      });
+    case "released":
+      throw new AppError({
+        statusCode: 409,
+        code: "HOLD_RELEASED",
+        message: "Booking hold has been released",
       });
     case "payment_failed":
       throw new AppError({
@@ -674,6 +880,8 @@ export function createBookingCheckoutService(
 ) {
   const getNow = options.now ?? (() => new Date());
   const holdTtlMs = options.holdTtlMs ?? DEFAULT_HOLD_TTL_MS;
+  const maxActiveHoldsPerActor =
+    options.maxActiveHoldsPerActor ?? MAX_ACTIVE_HOLDS_PER_ACTOR;
   const jwtSecret = options.jwtSecret ?? env.JWT_SECRET;
   const paymentGateway =
     options.paymentGateway ??
@@ -701,6 +909,7 @@ export function createBookingCheckoutService(
 
     let resolvedOrganizationId: string | null = null;
     const resolvedUserId: string | null = actor.userId ?? null;
+    const normalizedContactEmail = input.contactEmail.trim().toLowerCase();
 
     if (input.scope === "corporate") {
       if (!actor.userId) {
@@ -744,9 +953,16 @@ export function createBookingCheckoutService(
       resolvedOrganizationId = input.organizationId;
     }
 
-    const now = getNow();
+    const createdHoldResult = await prisma.$transaction(async (tx) => {
+      // Serialize hold creation per actor (stable user id for authenticated
+      // callers, normalized contact email for guests) so the active-hold cap
+      // cannot be bypassed by concurrent requests.
+      const actorLockKey =
+        resolvedUserId !== null
+          ? `hold-cap:user:${resolvedUserId}`
+          : `hold-cap:guest:${normalizedContactEmail}`;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${actorLockKey}, 0))`;
 
-    const createdHold = await prisma.$transaction(async (tx) => {
       if (resolvedOrganizationId !== null && resolvedUserId !== null) {
         const membership = await tx.organizationMember.findFirst({
           where: {
@@ -785,6 +1001,26 @@ export function createBookingCheckoutService(
       await tx.$queryRaw<Array<{ id: string }>>`
         SELECT id FROM vehicle_classes WHERE id = ${targetClass.id}::uuid FOR UPDATE
       `;
+
+      // Capture the authoritative timestamp only after acquiring the locks above.
+      const now = getNow();
+
+      const activeHoldCount = await tx.bookingHold.count({
+        where: {
+          status: "active",
+          expiresAt: { gt: now },
+          ...(resolvedUserId !== null
+            ? { userId: resolvedUserId }
+            : { userId: null, contactEmail: normalizedContactEmail }),
+        },
+      });
+      if (activeHoldCount >= maxActiveHoldsPerActor) {
+        throw new AppError({
+          statusCode: 429,
+          code: "TOO_MANY_ACTIVE_HOLDS",
+          message: `You can hold at most ${maxActiveHoldsPerActor} active bookings at a time. Complete or release an existing hold first.`,
+        });
+      }
 
       const { vehicleClass, vehicleModel, effectiveScheduledAt, fare } =
         await resolveAndValidateVehicleSelection(tx, input, now);
@@ -835,7 +1071,7 @@ export function createBookingCheckoutService(
           quotedFareCents: fare.fareCents,
           currency: fare.currency,
           contactName: input.contactName,
-          contactEmail: input.contactEmail,
+          contactEmail: normalizedContactEmail,
           contactPhone: input.contactPhone,
           passengerName,
           passengerPhone: input.passengerPhone ?? null,
@@ -866,9 +1102,10 @@ export function createBookingCheckoutService(
           : null,
       };
 
-      return hydratedHold;
+      return { hydratedHold, now };
     });
 
+    const { hydratedHold: createdHold, now: createdAtNow } = createdHoldResult;
     const guestHoldToken =
       resolvedUserId === null
         ? createGuestHoldToken(
@@ -879,7 +1116,7 @@ export function createBookingCheckoutService(
         : null;
 
     return {
-      hold: mapHoldToDto(createdHold, now),
+      hold: mapHoldToDto(createdHold, createdAtNow),
       guestHoldToken,
     };
   }
@@ -894,15 +1131,10 @@ export function createBookingCheckoutService(
       select: HOLD_WITH_RELATIONS_SELECT,
     });
 
-    if (!hold) {
-      throw new AppError({
-        statusCode: 404,
-        code: "HOLD_NOT_FOUND",
-        message: "Booking hold was not found",
-      });
+    if (!hold || !isSameHoldOwner(hold, actor, jwtSecret)) {
+      // Unify nonexistent and unauthorized hold access to avoid an existence oracle.
+      throw createHoldNotFoundError();
     }
-
-    assertHoldOwnership(hold, actor, jwtSecret);
 
     return { hold: mapHoldToDto(hold, now) };
   }
@@ -911,12 +1143,9 @@ export function createBookingCheckoutService(
     holdId: string,
     actor: BookingActor,
   ): Promise<ReleaseHoldResultDto> {
-    const now = getNow();
-
     return prisma.$transaction(async (tx) => {
-      await tx.$queryRaw<Array<{ id: string }>>`
-        SELECT id FROM booking_holds WHERE id = ${holdId}::uuid FOR UPDATE
-      `;
+      await lockBookingHoldRow(tx, holdId);
+      const now = getNow();
 
       const hold = await tx.bookingHold.findUnique({
         where: { id: holdId },
@@ -930,15 +1159,9 @@ export function createBookingCheckoutService(
         },
       });
 
-      if (!hold) {
-        throw new AppError({
-          statusCode: 404,
-          code: "HOLD_NOT_FOUND",
-          message: "Booking hold was not found",
-        });
+      if (!hold || !isSameHoldOwner(hold, actor, jwtSecret)) {
+        throw createHoldNotFoundError();
       }
-
-      assertHoldOwnership(hold, actor, jwtSecret);
 
       if (hold.status === "consumed") {
         throw new AppError({
@@ -973,6 +1196,14 @@ export function createBookingCheckoutService(
         };
       }
 
+      const pendingPayment = await tx.payment.findFirst({
+        where: { bookingHoldId: hold.id, status: "pending" },
+        select: { id: true },
+      });
+      if (pendingPayment) {
+        throw createPaymentInProgressError();
+      }
+
       await tx.bookingHold.update({
         where: { id: hold.id },
         data: { status: "released" },
@@ -990,343 +1221,490 @@ export function createBookingCheckoutService(
     input: CheckoutHoldInput,
     actor: BookingActor,
   ): Promise<CheckoutHoldHttpResult> {
-    const now = getNow();
+    const requestFingerprint = buildCheckoutRequestFingerprint(input);
 
-    for (let attempt = 1; attempt <= MAX_REFERENCE_RETRIES; attempt += 1) {
-      try {
-        const txOutcome = await prisma.$transaction(
-          async (tx): Promise<CheckoutTxOutcome> => {
-            // Serialize concurrent checkout attempts against the same hold row.
-            await tx.$queryRaw<Array<{ id: string }>>`
-              SELECT id FROM booking_holds WHERE id = ${input.holdId}::uuid FOR UPDATE
-            `;
+    // Stage 1 — short transaction: lock the hold row, validate ownership and
+    // status, reject in-flight duplicates, reserve a pending payment intent,
+    // and extend the hold expiry (never shortened) to cover gateway capture.
+    let stage1: CheckoutStage1Result;
+    try {
+      stage1 = await prisma.$transaction(
+        async (tx): Promise<CheckoutStage1Result> => {
+          await lockBookingHoldRow(tx, input.holdId);
+          const now = getNow();
 
-            const existingPayment = await loadExistingPayment(
-              tx,
-              input.idempotencyKey,
-            );
-
-            if (existingPayment) {
-              return evaluateExistingPayment(
+          const existingPayment = await loadExistingPayment(
+            tx,
+            input.idempotencyKey,
+          );
+          if (existingPayment) {
+            return {
+              kind: "outcome",
+              outcome: evaluateExistingPayment(
                 existingPayment,
                 input,
                 actor,
                 jwtSecret,
-              );
-            }
+                requestFingerprint,
+              ),
+            };
+          }
 
-            const hold = await tx.bookingHold.findUnique({
-              where: { id: input.holdId },
-              select: BOOKING_HOLD_BASE_SELECT,
+          const hold = await tx.bookingHold.findUnique({
+            where: { id: input.holdId },
+            select: BOOKING_HOLD_BASE_SELECT,
+          });
+          if (!hold || !isSameHoldOwner(hold, actor, jwtSecret)) {
+            throw createHoldNotFoundError();
+          }
+
+          if (hold.status === "consumed") {
+            throw new AppError({
+              statusCode: 409,
+              code: "HOLD_ALREADY_CONSUMED",
+              message: "Booking hold has already been consumed",
             });
+          }
 
-            if (!hold) {
+          if (hold.status === "released") {
+            throw new AppError({
+              statusCode: 409,
+              code: "HOLD_RELEASED",
+              message: "Booking hold has been released",
+            });
+          }
+
+          if (hold.status === "expired") {
+            return { kind: "outcome", outcome: { outcome: "expired" } };
+          }
+
+          if (hold.expiresAt.getTime() <= now.getTime()) {
+            await tx.bookingHold.update({
+              where: { id: hold.id },
+              data: { status: "expired" },
+            });
+            return { kind: "outcome", outcome: { outcome: "expired" } };
+          }
+
+          const inFlightPayment = await tx.payment.findFirst({
+            where: { bookingHoldId: hold.id, status: "pending" },
+            select: { id: true },
+          });
+          if (inFlightPayment) {
+            throw createPaymentInProgressError();
+          }
+
+          if (hold.organizationId !== null) {
+            // Reject non-members before reserving any payment intent or calling the PSP.
+            const actorUserId = actor.userId;
+            const activeMembership = actorUserId
+              ? await tx.organizationMember.findFirst({
+                  where: {
+                    organizationId: hold.organizationId,
+                    userId: actorUserId,
+                    status: "active",
+                  },
+                  select: { id: true },
+                })
+              : null;
+            if (!activeMembership) {
               throw new AppError({
-                statusCode: 404,
-                code: "HOLD_NOT_FOUND",
-                message: "Booking hold was not found",
+                statusCode: 403,
+                code: "CORPORATE_MEMBERSHIP_REQUIRED",
+                message:
+                  "Active corporate membership is required to complete corporate checkout",
               });
             }
+          }
 
-            assertHoldOwnership(hold, actor, jwtSecret);
+          const graceExpiresAt = new Date(
+            Math.max(
+              hold.expiresAt.getTime(),
+              now.getTime() + IN_FLIGHT_HOLD_GRACE_MS,
+            ),
+          );
 
-            if (hold.status === "consumed") {
-              throw new AppError({
-                statusCode: 409,
-                code: "HOLD_ALREADY_CONSUMED",
-                message: "Booking hold has already been consumed",
-              });
+          const pendingIntent = await tx.payment.create({
+            data: {
+              tripId: null,
+              bookingHoldId: hold.id,
+              idempotencyKey: input.idempotencyKey,
+              amountCents: hold.quotedFareCents,
+              currency: hold.currency.trim(),
+              status: "pending",
+              provider: PENDING_PAYMENT_PROVIDER,
+              providerReference: null,
+              requestFingerprint,
+              paidAt: null,
+            },
+            select: { id: true },
+          });
+
+          if (graceExpiresAt.getTime() > hold.expiresAt.getTime()) {
+            await tx.bookingHold.update({
+              where: { id: hold.id },
+              data: { expiresAt: graceExpiresAt },
+            });
+          }
+
+          return {
+            kind: "proceed",
+            pendingPaymentId: pendingIntent.id,
+            amountCents: hold.quotedFareCents,
+            currency: hold.currency.trim(),
+          };
+        },
+      );
+    } catch (err) {
+      const mapped = resolveCheckoutP2002Error(err);
+      if (mapped) {
+        throw mapped;
+      }
+      throw err;
+    }
+
+    if (stage1.kind === "outcome") {
+      return finalizeCheckoutOutcome(stage1.outcome);
+    }
+
+    // Stage 2 — call the payment gateway with NO database transaction or row
+    // lock held. The pending payment row (and its unique partial index) prevents
+    // concurrent retries from charging the same hold twice.
+    let chargeResult: PaymentChargeResult;
+    try {
+      chargeResult = await paymentGateway.charge({
+        holdId: input.holdId,
+        amountCents: stage1.amountCents,
+        currency: stage1.currency,
+        idempotencyKey: input.idempotencyKey,
+        paymentMethod: input.paymentMethod,
+        simulateOutcome: input.simulateOutcome,
+      });
+    } catch {
+      // Ambiguous capture outcome: keep the pending payment row so retries
+      // return 409 PAYMENT_IN_PROGRESS instead of charging again.
+      throw new AppError({
+        statusCode: 502,
+        jsendStatus: "error",
+        code: "PAYMENT_GATEWAY_UNAVAILABLE",
+        message:
+          "Payment provider is temporarily unavailable; the payment outcome is pending reconciliation",
+      });
+    }
+
+    if (
+      chargeResult.status === "failed" ||
+      chargeResult.status === "cancelled"
+    ) {
+      await prisma.payment.updateMany({
+        where: { id: stage1.pendingPaymentId, status: "pending" },
+        data: {
+          status: chargeResult.status,
+          provider: chargeResult.provider,
+          providerReference: chargeResult.providerReference,
+          paidAt: null,
+        },
+      });
+
+      return finalizeCheckoutOutcome(
+        chargeResult.status === "failed"
+          ? {
+              outcome: "payment_failed",
+              failureMessage:
+                chargeResult.failureMessage ??
+                "Payment was declined by the payment provider",
             }
+          : {
+              outcome: "payment_cancelled",
+              failureMessage:
+                chargeResult.failureMessage ??
+                "Payment was cancelled before completion",
+            },
+      );
+    }
 
-            if (hold.status === "released") {
-              throw new AppError({
-                statusCode: 409,
-                code: "HOLD_RELEASED",
-                message: "Booking hold has been released",
-              });
-            }
+    // Stage 3 — short transaction: lock the hold, then the reference counters in
+    // strict order (hold -> trip:YYYYMMDD -> receipt:YYYYMM), consume the hold,
+    // finalize the pending payment, and create trip + receipt atomically.
+    let txOutcome: CheckoutTxOutcome;
+    try {
+      txOutcome = await prisma.$transaction(
+        async (tx): Promise<CheckoutTxOutcome> => {
+          await lockBookingHoldRow(tx, input.holdId);
+          const now = getNow();
 
-            if (hold.status === "expired") {
-              return { outcome: "expired" };
-            }
+          const hold = await tx.bookingHold.findUnique({
+            where: { id: input.holdId },
+            select: BOOKING_HOLD_BASE_SELECT,
+          });
+          if (!hold || !isSameHoldOwner(hold, actor, jwtSecret)) {
+            throw createHoldNotFoundError();
+          }
 
-            if (hold.expiresAt.getTime() <= now.getTime()) {
+          const pendingPayment = await tx.payment.findUnique({
+            where: { id: stage1.pendingPaymentId },
+            select: { id: true, status: true, bookingHoldId: true },
+          });
+          if (
+            !pendingPayment ||
+            pendingPayment.status !== "pending" ||
+            pendingPayment.bookingHoldId !== hold.id
+          ) {
+            throw createPaymentInProgressError();
+          }
+
+          if (
+            hold.status !== "active" ||
+            hold.expiresAt.getTime() <= now.getTime()
+          ) {
+            if (hold.status === "active") {
               await tx.bookingHold.update({
                 where: { id: hold.id },
                 data: { status: "expired" },
               });
-              return { outcome: "expired" };
             }
-
-            const vehicleClass = await tx.vehicleClass.findUniqueOrThrow({
-              where: { id: hold.vehicleClassId },
-              select: HOLD_VEHICLE_CLASS_SELECT,
-            });
-
-            const vehicleModel = hold.vehicleModelId
-              ? await tx.vehicleModel.findUnique({
-                  where: { id: hold.vehicleModelId },
-                  select: HOLD_VEHICLE_MODEL_SELECT,
-                })
-              : null;
-
-            const organization = hold.organizationId
-              ? await tx.organization.findUnique({
-                  where: { id: hold.organizationId },
-                  select: HOLD_ORGANIZATION_SELECT,
-                })
-              : null;
-
-            let scope: TripScope = "personal";
-            let organizationId: string | null = null;
-            let requesterMemberId: string | null = null;
-            let requesterNameSnapshot: string | null = null;
-
-            if (hold.organizationId !== null) {
-              if (!actor.userId) {
-                throw new AppError({
-                  statusCode: 401,
-                  code: "UNAUTHORIZED",
-                  message: "Authentication is required for corporate checkout",
-                });
-              }
-
-              const activeMembership = await tx.organizationMember.findFirst({
-                where: {
-                  organizationId: hold.organizationId,
-                  userId: actor.userId,
-                  status: "active",
-                },
-                select: {
-                  id: true,
-                  displayName: true,
-                },
-              });
-
-              if (!activeMembership) {
-                throw new AppError({
-                  statusCode: 403,
-                  code: "CORPORATE_MEMBERSHIP_REQUIRED",
-                  message:
-                    "Active corporate membership is required to complete corporate checkout",
-                });
-              }
-
-              scope = "corporate";
-              organizationId = hold.organizationId;
-              requesterMemberId = activeMembership.id;
-              requesterNameSnapshot =
-                activeMembership.displayName ??
-                actor.fullName ??
-                hold.contactName;
-            }
-
-            const currency = hold.currency.trim();
-            const chargeResult = await paymentGateway.charge({
-              holdId: hold.id,
-              amountCents: hold.quotedFareCents,
-              currency,
-              idempotencyKey: input.idempotencyKey,
-              paymentMethod: input.paymentMethod,
-              simulateOutcome: input.simulateOutcome,
-            });
-
-            if (
-              chargeResult.status === "failed" ||
-              chargeResult.status === "cancelled"
-            ) {
-              await tx.payment.create({
-                data: {
-                  tripId: null,
-                  bookingHoldId: hold.id,
-                  idempotencyKey: input.idempotencyKey,
-                  amountCents: hold.quotedFareCents,
-                  currency,
-                  status: chargeResult.status,
-                  provider: chargeResult.provider,
-                  providerReference: chargeResult.providerReference,
-                  paidAt: null,
-                },
-              });
-
-              return chargeResult.status === "failed"
-                ? {
-                    outcome: "payment_failed",
-                    failureMessage:
-                      chargeResult.failureMessage ??
-                      "Payment was declined by the payment provider",
-                  }
-                : {
-                    outcome: "payment_cancelled",
-                    failureMessage:
-                      chargeResult.failureMessage ??
-                      "Payment was cancelled before completion",
-                  };
-            }
-
-            const consumed = await tx.bookingHold.updateMany({
-              where: {
-                id: hold.id,
-                status: "active",
-              },
+            // Capture already happened: keep the payment pending with the provider
+            // reference for reconciliation/refund, and never fabricate confirmation.
+            await tx.payment.update({
+              where: { id: pendingPayment.id },
               data: {
-                status: "consumed",
-              },
-            });
-
-            if (consumed.count !== 1) {
-              throw new AppError({
-                statusCode: 409,
-                code: "HOLD_ALREADY_CONSUMED",
-                message: "Booking hold has already been consumed",
-              });
-            }
-
-            const tripReference = generateTripReference(now);
-            const receiptReference = generateReceiptReference(now);
-            const vehicleModelSnapshot = vehicleModel?.displayName ?? null;
-
-            const trip = await tx.trip.create({
-              data: {
-                reference: tripReference,
-                scope,
-                bookingHoldId: hold.id,
-                userId: hold.userId,
-                organizationId,
-                requesterMemberId,
-                service: hold.service,
-                timing: hold.timing,
-                status: "booked",
-                paymentStatus: "paid",
-                pickupLocation: hold.pickupLocation,
-                dropoffLocation: hold.dropoffLocation,
-                hours: hold.hours,
-                scheduledAt: hold.scheduledAt,
-                bookedAt: now,
-                vehicleClassId: hold.vehicleClassId,
-                vehicleModelId: hold.vehicleModelId,
-                vehicleClassSlug: vehicleClass.slug,
-                vehicleClassNameSnapshot: vehicleClass.nameEn,
-                vehicleModelSnapshot,
-                pricingKind: hold.pricingKind,
-                packageId: hold.packageId,
-                fareCents: hold.quotedFareCents,
-                currency,
-                requesterNameSnapshot,
-                contactName: hold.contactName,
-                contactEmail: hold.contactEmail,
-                contactPhone: hold.contactPhone,
-                passengerName: hold.passengerName,
-                passengerPhone: hold.passengerPhone,
-                isAirportPickup: hold.isAirportPickup,
-                flightNumber: hold.flightNumber,
-              },
-              select: TRIP_DTO_SELECT,
-            });
-
-            const payment = await tx.payment.create({
-              data: {
-                tripId: trip.id,
-                bookingHoldId: hold.id,
-                idempotencyKey: input.idempotencyKey,
-                amountCents: hold.quotedFareCents,
-                currency,
-                status: "succeeded",
                 provider: chargeResult.provider,
                 providerReference: chargeResult.providerReference,
-                paidAt: now,
               },
-              select: PAYMENT_DTO_SELECT,
+            });
+            return hold.status === "released"
+              ? { outcome: "released" }
+              : { outcome: "expired" };
+          }
+
+          let scope: TripScope = "personal";
+          let organizationId: string | null = null;
+          let requesterMemberId: string | null = null;
+          let requesterNameSnapshot: string | null = null;
+          let organizationName: string | null = null;
+
+          if (hold.organizationId !== null) {
+            if (!actor.userId) {
+              throw new AppError({
+                statusCode: 401,
+                code: "UNAUTHORIZED",
+                message: "Authentication is required for corporate checkout",
+              });
+            }
+
+            const activeMembership = await tx.organizationMember.findFirst({
+              where: {
+                organizationId: hold.organizationId,
+                userId: actor.userId,
+                status: "active",
+              },
+              select: {
+                id: true,
+                displayName: true,
+              },
             });
 
-            const receiptSnapshot: Prisma.InputJsonObject = {
-              tripReference: trip.reference,
-              receiptReference,
-              scope: trip.scope,
-              organizationName: organization?.name ?? null,
-              requesterName: requesterNameSnapshot,
-              passengerName: trip.passengerName,
-              contactName: trip.contactName,
-              contactEmail: trip.contactEmail,
-              contactPhone: trip.contactPhone,
-              pickupLocation: trip.pickupLocation,
-              dropoffLocation: trip.dropoffLocation,
-              hours: trip.hours,
-              service: trip.service,
-              timing: trip.timing,
-              scheduledAt: trip.scheduledAt.toISOString(),
-              bookedAt: trip.bookedAt.toISOString(),
-              vehicleClass: trip.vehicleClassNameSnapshot,
-              vehicleClassSlug: trip.vehicleClassSlug,
-              vehicleModel: trip.vehicleModelSnapshot,
-              pricingKind: trip.pricingKind,
-              packageId: trip.packageId,
-              amountCents: trip.fareCents,
-              currency,
-              paymentStatus: "paid",
-              provider: payment.provider,
-              providerReference: payment.providerReference,
-              cardBrand: chargeResult.card?.brand ?? null,
-              cardLast4: chargeResult.card?.last4 ?? null,
-            };
+            if (!activeMembership) {
+              throw new AppError({
+                statusCode: 403,
+                code: "CORPORATE_MEMBERSHIP_REQUIRED",
+                message:
+                  "Active corporate membership is required to complete corporate checkout",
+              });
+            }
 
-            const receipt = await tx.receipt.create({
-              data: {
-                tripId: trip.id,
-                paymentId: payment.id,
-                receiptReference,
-                amountCents: hold.quotedFareCents,
-                currency,
-                issuedAt: now,
-                snapshotJson: receiptSnapshot,
-              },
-              select: RECEIPT_DTO_SELECT,
+            const organization = await tx.organization.findUnique({
+              where: { id: hold.organizationId },
+              select: HOLD_ORGANIZATION_SELECT,
             });
 
-            return {
-              outcome: "created_success",
-              payload: buildCheckoutResponseDto(
-                trip,
-                payment,
-                receipt,
-                chargeResult.card,
-                false,
-              ),
-            };
-          },
-        );
+            scope = "corporate";
+            organizationId = hold.organizationId;
+            requesterMemberId = activeMembership.id;
+            requesterNameSnapshot =
+              activeMembership.displayName ??
+              actor.fullName ??
+              hold.contactName;
+            organizationName = organization?.name ?? null;
+          }
 
-        return finalizeCheckoutOutcome(txOutcome);
-      } catch (err) {
-        if (getPrismaErrorCode(err) !== "P2002") {
-          throw err;
-        }
+          const vehicleClass = await tx.vehicleClass.findUniqueOrThrow({
+            where: { id: hold.vehicleClassId },
+            select: HOLD_VEHICLE_CLASS_SELECT,
+          });
+          const vehicleModel = hold.vehicleModelId
+            ? await tx.vehicleModel.findUnique({
+                where: { id: hold.vehicleModelId },
+                select: HOLD_VEHICLE_MODEL_SELECT,
+              })
+            : null;
 
-        const existingPayment = await loadExistingPayment(
-          prisma,
-          input.idempotencyKey,
-        );
-
-        if (existingPayment) {
-          return finalizeCheckoutOutcome(
-            evaluateExistingPayment(existingPayment, input, actor, jwtSecret),
+          // Strict lock order after the hold row: trip counter, then receipt counter.
+          const tripSequence = await incrementReferenceCounter(
+            tx,
+            tripReferenceCounterScope(now),
           );
-        }
+          if (tripSequence > MAX_REFERENCE_SEQUENCE) {
+            throw createReferenceExhaustedError();
+          }
+          const receiptSequence = await incrementReferenceCounter(
+            tx,
+            receiptReferenceCounterScope(now),
+          );
+          if (receiptSequence > MAX_REFERENCE_SEQUENCE) {
+            throw createReferenceExhaustedError();
+          }
 
-        if (attempt === MAX_REFERENCE_RETRIES) {
-          throw err;
-        }
+          const tripReference = formatTripReference(now, tripSequence);
+          const receiptReference = formatReceiptReference(now, receiptSequence);
+
+          const consumed = await tx.bookingHold.updateMany({
+            where: {
+              id: hold.id,
+              status: "active",
+            },
+            data: {
+              status: "consumed",
+            },
+          });
+
+          if (consumed.count !== 1) {
+            throw new AppError({
+              statusCode: 409,
+              code: "HOLD_ALREADY_CONSUMED",
+              message: "Booking hold has already been consumed",
+            });
+          }
+
+          const currency = hold.currency.trim();
+          const vehicleModelSnapshot = vehicleModel?.displayName ?? null;
+
+          const trip = await tx.trip.create({
+            data: {
+              reference: tripReference,
+              scope,
+              bookingHoldId: hold.id,
+              userId: hold.userId,
+              organizationId,
+              requesterMemberId,
+              service: hold.service,
+              timing: hold.timing,
+              status: "booked",
+              paymentStatus: "paid",
+              pickupLocation: hold.pickupLocation,
+              dropoffLocation: hold.dropoffLocation,
+              hours: hold.hours,
+              scheduledAt: hold.scheduledAt,
+              bookedAt: now,
+              vehicleClassId: hold.vehicleClassId,
+              vehicleModelId: hold.vehicleModelId,
+              vehicleClassSlug: vehicleClass.slug,
+              vehicleClassNameSnapshot: vehicleClass.nameEn,
+              vehicleModelSnapshot,
+              pricingKind: hold.pricingKind,
+              packageId: hold.packageId,
+              fareCents: hold.quotedFareCents,
+              currency,
+              requesterNameSnapshot,
+              contactName: hold.contactName,
+              contactEmail: hold.contactEmail,
+              contactPhone: hold.contactPhone,
+              passengerName: hold.passengerName,
+              passengerPhone: hold.passengerPhone,
+              isAirportPickup: hold.isAirportPickup,
+              flightNumber: hold.flightNumber,
+            },
+            select: TRIP_DTO_SELECT,
+          });
+
+          const payment = await tx.payment.update({
+            where: { id: pendingPayment.id },
+            data: {
+              tripId: trip.id,
+              status: "succeeded",
+              provider: chargeResult.provider,
+              providerReference: chargeResult.providerReference,
+              paidAt: now,
+            },
+            select: PAYMENT_DTO_SELECT,
+          });
+
+          const receiptSnapshot: Prisma.InputJsonObject = {
+            tripReference: trip.reference,
+            receiptReference,
+            scope: trip.scope,
+            organizationName,
+            requesterName: requesterNameSnapshot,
+            passengerName: trip.passengerName,
+            contactName: trip.contactName,
+            contactEmail: trip.contactEmail,
+            contactPhone: trip.contactPhone,
+            pickupLocation: trip.pickupLocation,
+            dropoffLocation: trip.dropoffLocation,
+            hours: trip.hours,
+            service: trip.service,
+            timing: trip.timing,
+            scheduledAt: trip.scheduledAt.toISOString(),
+            bookedAt: trip.bookedAt.toISOString(),
+            vehicleClass: trip.vehicleClassNameSnapshot,
+            vehicleClassSlug: trip.vehicleClassSlug,
+            vehicleModel: trip.vehicleModelSnapshot,
+            pricingKind: trip.pricingKind,
+            packageId: trip.packageId,
+            amountCents: trip.fareCents,
+            currency,
+            paymentStatus: "paid",
+            provider: payment.provider,
+            providerReference: payment.providerReference,
+            cardBrand: chargeResult.card?.brand ?? null,
+            cardLast4: chargeResult.card?.last4 ?? null,
+          };
+
+          const receipt = await tx.receipt.create({
+            data: {
+              tripId: trip.id,
+              paymentId: payment.id,
+              receiptReference,
+              amountCents: hold.quotedFareCents,
+              currency,
+              issuedAt: now,
+              snapshotJson: receiptSnapshot,
+            },
+            select: RECEIPT_DTO_SELECT,
+          });
+
+          return {
+            outcome: "created_success",
+            payload: buildCheckoutResponseDto(
+              trip,
+              payment,
+              receipt,
+              chargeResult.card,
+              false,
+            ),
+          };
+        },
+      );
+    } catch (err) {
+      // Finalization failed after a successful capture: persist the provider
+      // reference on the still-pending payment for reconciliation/refund and
+      // never invoke charge() again for this attempt.
+      try {
+        await prisma.payment.updateMany({
+          where: { id: stage1.pendingPaymentId, status: "pending" },
+          data: {
+            provider: chargeResult.provider,
+            providerReference: chargeResult.providerReference,
+          },
+        });
+      } catch {
+        // Best-effort metadata update; the pending row already blocks re-charging.
       }
+      throw err;
     }
 
-    throw new AppError({
-      statusCode: 500,
-      jsendStatus: "error",
-      code: "CHECKOUT_REFERENCE_EXHAUSTED",
-      message: "Unable to generate unique booking references",
-    });
+    return finalizeCheckoutOutcome(txOutcome);
   }
-
   return {
     createHold,
     getHold,
