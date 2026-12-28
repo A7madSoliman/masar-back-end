@@ -1,6 +1,8 @@
-import "dotenv/config";
 import { PrismaPg } from "@prisma/adapter-pg";
 import bcrypt from "bcrypt";
+import dotenv from "dotenv";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { PrismaClient } from "../src/generated/prisma/client.js";
 import type {
@@ -13,16 +15,54 @@ import type {
   TripScope,
 } from "../src/generated/prisma/enums.js";
 
-const databaseUrl = process.env.DATABASE_URL;
-if (!databaseUrl) {
-  throw new Error("DATABASE_URL is required to run prisma/seed.ts");
+const DISALLOWED_SEED_PASSWORDS = new Set([
+  "masardev123!",
+  "password",
+  "password123",
+  "changeme",
+  "changeme123",
+]);
+
+export interface SeedConfig {
+  databaseUrl: string;
+  devPassword: string;
 }
 
-const pool = new pg.Pool({ connectionString: databaseUrl });
-const adapter = new PrismaPg(pool);
-const prisma = new PrismaClient({ adapter });
+export function resolveSeedConfig(
+  envObj: NodeJS.ProcessEnv = process.env,
+): SeedConfig {
+  const nodeEnv = envObj.NODE_ENV?.trim().toLowerCase();
+  if (nodeEnv === "production") {
+    throw new Error(
+      "Refusing to run development seed script when NODE_ENV is production",
+    );
+  }
 
-const DEV_PASSWORD = process.env.SEED_DEV_PASSWORD ?? "MasarDev123!";
+  const rawPassword = envObj.SEED_DEV_PASSWORD;
+  const devPassword = typeof rawPassword === "string" ? rawPassword.trim() : "";
+  const loweredPassword = devPassword.toLowerCase();
+
+  if (
+    devPassword.length < 8 ||
+    Buffer.byteLength(devPassword, "utf8") > 72 ||
+    !/[A-Za-z]/.test(devPassword) ||
+    !/\d/.test(devPassword) ||
+    DISALLOWED_SEED_PASSWORDS.has(loweredPassword) ||
+    loweredPassword.startsWith("replace-with")
+  ) {
+    throw new Error(
+      "SEED_DEV_PASSWORD is required (8-72 UTF-8 bytes with letters and numbers) and cannot use default or placeholder values",
+    );
+  }
+
+  const databaseUrl = envObj.DATABASE_URL?.trim();
+  if (!databaseUrl) {
+    throw new Error("DATABASE_URL is required to run prisma/seed.ts");
+  }
+
+  return { databaseUrl, devPassword };
+}
+
 const VERIFIED_AT = new Date("2026-11-01T09:00:00Z");
 
 const IDS = {
@@ -71,8 +111,8 @@ interface SeedTripInput {
   flightNumber: string | null;
 }
 
-async function main(): Promise<void> {
-  const passwordHash = await bcrypt.hash(DEV_PASSWORD, 10);
+async function main(prisma: PrismaClient, devPassword: string): Promise<void> {
+  const passwordHash = await bcrypt.hash(devPassword, 10);
 
   // 1. Vehicle classes
   const classData = [
@@ -167,12 +207,13 @@ async function main(): Promise<void> {
     },
   ];
 
+  const modelIdByClassAndName = new Map<string, string>();
   for (const model of modelData) {
     const vehicleClassId = classIdBySlug.get(model.classSlug);
     if (!vehicleClassId) {
       throw new Error(`Missing vehicle class for slug ${model.classSlug}`);
     }
-    await prisma.vehicleModel.upsert({
+    const record = await prisma.vehicleModel.upsert({
       where: { slug: model.slug },
       update: {
         vehicleClassId,
@@ -188,6 +229,10 @@ async function main(): Promise<void> {
         isAvailable: true,
       },
     });
+    modelIdByClassAndName.set(
+      `${model.classSlug}::${model.displayName}`,
+      record.id,
+    );
   }
 
   // 3. Corporate organization (Nukhba Executive Group)
@@ -705,6 +750,22 @@ async function main(): Promise<void> {
   for (const item of tripsData) {
     const bookedAt = new Date(item.bookedAt);
     const scheduledAt = new Date(item.scheduledAt);
+    const vehicleClassId = classIdBySlug.get(item.vehicleClassSlug);
+    if (!vehicleClassId) {
+      throw new Error(
+        `Missing vehicle class for seeded trip ${item.reference}: ${item.vehicleClassSlug}`,
+      );
+    }
+    const vehicleModelId = item.vehicleModelSnapshot
+      ? (modelIdByClassAndName.get(
+          `${item.vehicleClassSlug}::${item.vehicleModelSnapshot}`,
+        ) ?? null)
+      : null;
+    if (item.vehicleModelSnapshot && !vehicleModelId) {
+      throw new Error(
+        `Missing vehicle model for seeded trip ${item.reference}: ${item.vehicleModelSnapshot}`,
+      );
+    }
 
     const trip = await prisma.trip.upsert({
       where: { reference: item.reference },
@@ -713,6 +774,8 @@ async function main(): Promise<void> {
         pickupLocation: item.pickupLocation,
         dropoffLocation: item.dropoffLocation,
         fareCents: item.fareCents,
+        vehicleClassId,
+        vehicleModelId,
         vehicleModelSnapshot: item.vehicleModelSnapshot,
         passengerName: item.passengerName,
       },
@@ -732,6 +795,8 @@ async function main(): Promise<void> {
         hours: item.hours,
         scheduledAt,
         bookedAt,
+        vehicleClassId,
+        vehicleModelId,
         vehicleClassSlug: item.vehicleClassSlug,
         vehicleClassNameSnapshot: item.vehicleClassNameSnapshot,
         vehicleModelSnapshot: item.vehicleModelSnapshot,
@@ -803,12 +868,36 @@ async function main(): Promise<void> {
   console.log("MASAR seed complete.");
 }
 
-main()
-  .catch((error) => {
-    console.error("Seed failed:", error);
-    process.exitCode = 1;
-  })
-  .finally(async () => {
+function isDirectEntrypoint(): boolean {
+  const invokedPath = process.argv[1];
+  if (!invokedPath) {
+    return false;
+  }
+  const currentFile = path.resolve(fileURLToPath(import.meta.url));
+  const targetFile = path.resolve(invokedPath);
+  return process.platform === "win32"
+    ? currentFile.toLowerCase() === targetFile.toLowerCase()
+    : currentFile === targetFile;
+}
+
+async function runSeedCli(): Promise<void> {
+  dotenv.config({ quiet: true });
+  const { databaseUrl, devPassword } = resolveSeedConfig(process.env);
+  const pool = new pg.Pool({ connectionString: databaseUrl });
+  const adapter = new PrismaPg(pool);
+  const prisma = new PrismaClient({ adapter });
+
+  try {
+    await main(prisma, devPassword);
+  } finally {
     await prisma.$disconnect();
     await pool.end();
+  }
+}
+
+if (isDirectEntrypoint()) {
+  runSeedCli().catch((error) => {
+    console.error("Seed failed:", error);
+    process.exitCode = 1;
   });
+}

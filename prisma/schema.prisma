@@ -188,6 +188,8 @@ model OrganizationMember {
 
   @@unique([organizationId, invitedEmail])
   @@index([organizationId, status, role])
+  @@index([userId, status])
+  @@index([invitedEmail, status])
   @@map("organization_members")
 }
 
@@ -209,6 +211,7 @@ model VehicleClass {
 
   models       VehicleModel[]
   bookingHolds BookingHold[]
+  trips        Trip[]
 
   @@map("vehicle_classes")
 }
@@ -225,6 +228,7 @@ model VehicleModel {
 
   vehicleClass VehicleClass  @relation(fields: [vehicleClassId], references: [id], onDelete: Restrict)
   bookingHolds BookingHold[]
+  trips        Trip[]
 
   @@index([vehicleClassId, isAvailable])
   @@map("vehicle_models")
@@ -289,6 +293,8 @@ model Trip {
   hours                    Int?
   scheduledAt              DateTime            @map("scheduled_at") @db.Timestamptz(6)
   bookedAt                 DateTime            @default(now()) @map("booked_at") @db.Timestamptz(6)
+  vehicleClassId           String?             @map("vehicle_class_id") @db.Uuid
+  vehicleModelId           String?             @map("vehicle_model_id") @db.Uuid
   vehicleClassSlug         String              @map("vehicle_class_slug") @db.VarChar(40)
   vehicleClassNameSnapshot String              @map("vehicle_class_name_snapshot") @db.VarChar(80)
   vehicleModelSnapshot     String?             @map("vehicle_model_snapshot") @db.VarChar(120)
@@ -311,6 +317,8 @@ model Trip {
   user            User?               @relation(fields: [userId], references: [id], onDelete: SetNull)
   organization    Organization?       @relation(fields: [organizationId], references: [id], onDelete: Restrict)
   requesterMember OrganizationMember? @relation("RequesterMember", fields: [requesterMemberId], references: [id], onDelete: SetNull)
+  vehicleClass    VehicleClass?       @relation(fields: [vehicleClassId], references: [id], onDelete: Restrict)
+  vehicleModel    VehicleModel?       @relation(fields: [vehicleModelId], references: [id], onDelete: Restrict)
   payments        Payment[]
   receipt         Receipt?
 

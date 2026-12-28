@@ -1203,6 +1203,8 @@ export function createBookingCheckoutService(
                 hours: hold.hours,
                 scheduledAt: hold.scheduledAt,
                 bookedAt: now,
+                vehicleClassId: hold.vehicleClassId,
+                vehicleModelId: hold.vehicleModelId,
                 vehicleClassSlug: vehicleClass.slug,
                 vehicleClassNameSnapshot: vehicleClass.nameEn,
                 vehicleModelSnapshot,

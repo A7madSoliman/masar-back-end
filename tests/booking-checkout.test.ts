@@ -686,9 +686,18 @@ describe("BE-004 Expiring Holds & Atomic Prepaid Checkout", () => {
 
       const holdInDb = await prisma.bookingHold.findUnique({
         where: { id: holdId },
-        select: { status: true },
+        select: { status: true, vehicleClassId: true, vehicleModelId: true },
       });
       expect(holdInDb?.status).toBe("consumed");
+
+      const tripInDb = await prisma.trip.findUnique({
+        where: { id: data.trip.id },
+        select: { vehicleClassId: true, vehicleModelId: true },
+      });
+      expect(tripInDb).toEqual({
+        vehicleClassId: holdInDb?.vehicleClassId,
+        vehicleModelId: holdInDb?.vehicleModelId,
+      });
 
       // Releasing an already-consumed hold returns 409 HOLD_ALREADY_CONSUMED
       const releaseConsumedRes = await request(testApp)

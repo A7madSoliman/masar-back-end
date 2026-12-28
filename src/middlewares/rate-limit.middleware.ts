@@ -127,6 +127,20 @@ export function createBaselineRateLimiter(
   });
 }
 
+export function createHealthRateLimiter(
+  enabled: boolean,
+  overrides: RateLimiterOverrides = {},
+): RequestHandler {
+  return createRateLimiter({
+    enabled,
+    windowMs: overrides.windowMs ?? DEFAULT_WINDOW_MS,
+    limit: overrides.limit ?? 600,
+    message:
+      overrides.message ??
+      "Too many health check requests. Please try again later.",
+  });
+}
+
 export function createAuthMutationRateLimiter(
   enabled: boolean,
   overrides: RateLimiterOverrides = {},

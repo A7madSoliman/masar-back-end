@@ -1,5 +1,13 @@
 import request from "supertest";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { createApp } from "../src/app.js";
 import { disconnectPrisma, prisma } from "../src/config/prisma.js";
 import {
@@ -207,6 +215,8 @@ async function createTestHold(overrides: {
 
 async function createTestTrip(overrides: {
   reference: string;
+  vehicleClassId?: string;
+  vehicleModelId?: string | null;
   vehicleClassSlug: string;
   vehicleClassNameSnapshot: string;
   vehicleModelSnapshot?: string | null;
@@ -216,6 +226,29 @@ async function createTestTrip(overrides: {
   hours?: number | null;
   scheduledAt: Date;
 }) {
+  const resolvedClassId =
+    overrides.vehicleClassId ?? classIdBySlug.get(overrides.vehicleClassSlug);
+  const resolvedModelId =
+    overrides.vehicleModelId !== undefined
+      ? overrides.vehicleModelId
+      : overrides.vehicleModelSnapshot
+        ? CANONICAL_MODELS.find(
+            (m) =>
+              m.classSlug === overrides.vehicleClassSlug &&
+              (m.displayName === overrides.vehicleModelSnapshot ||
+                m.slug === overrides.vehicleModelSnapshot),
+          )?.slug
+          ? modelIdBySlug.get(
+              CANONICAL_MODELS.find(
+                (m) =>
+                  m.classSlug === overrides.vehicleClassSlug &&
+                  (m.displayName === overrides.vehicleModelSnapshot ||
+                    m.slug === overrides.vehicleModelSnapshot),
+              )!.slug,
+            )
+          : null
+        : null;
+
   return prisma.trip.create({
     data: {
       reference: overrides.reference,
@@ -229,6 +262,8 @@ async function createTestTrip(overrides: {
       dropoffLocation: overrides.service === "hourly" ? null : "New Cairo",
       hours: overrides.hours ?? null,
       scheduledAt: overrides.scheduledAt,
+      vehicleClassId: resolvedClassId ?? null,
+      vehicleModelId: resolvedModelId ?? null,
       vehicleClassSlug: overrides.vehicleClassSlug,
       vehicleClassNameSnapshot: overrides.vehicleClassNameSnapshot,
       vehicleModelSnapshot: overrides.vehicleModelSnapshot ?? null,
@@ -1091,6 +1126,296 @@ describe("BE-003 Fleet Catalog, Availability & Quote Engine", () => {
       expect(revalRes.body.data.currency).toBe("USD");
       expect(revalRes.body.data.fareCents).toBe(authoritativeFare);
       expect(revalRes.body.data.priceChanged).toBe(false);
+    });
+  });
+
+  describe("BE-003 Availability Hardening & Regression Cases", () => {
+    it("handles class-level holds (vehicleModelId = null) accurately in a two-model class", async () => {
+      const suvId = classIdBySlug.get("executive-suv")!;
+
+      // 1 class-level hold reduces availableUnits from 2 -> 1 while keeping both models selectable individually.
+      await createTestHold({
+        vehicleClassId: suvId,
+        vehicleModelId: null,
+        scheduledAt: new Date(SCHEDULED_AT),
+        status: "active",
+        expiresAt: new Date(FIXED_NOW.getTime() + 600_000),
+      });
+
+      const afterOneRes = await request(testApp)
+        .post("/api/v1/booking/search")
+        .send({
+          service: "pointToPoint",
+          timing: "scheduled",
+          pickupLocation: "Cairo Airport",
+          dropoffLocation: "Zamalek",
+          scheduledAt: SCHEDULED_AT,
+          passengers: 5,
+          luggage: 4,
+        });
+
+      expect(afterOneRes.status).toBe(200);
+      expect(afterOneRes.body.data.classes[0].available).toBe(true);
+      expect(afterOneRes.body.data.classes[0].availableUnits).toBe(1);
+      expect(
+        afterOneRes.body.data.classes[0].models.every(
+          (model: { available: boolean }) => model.available,
+        ),
+      ).toBe(true);
+
+      // A 2nd class-level hold exhausts the 2-model class completely.
+      await createTestHold({
+        vehicleClassId: suvId,
+        vehicleModelId: null,
+        scheduledAt: new Date(SCHEDULED_AT),
+        status: "active",
+        expiresAt: new Date(FIXED_NOW.getTime() + 600_000),
+      });
+
+      const afterTwoRes = await request(testApp)
+        .post("/api/v1/booking/search")
+        .send({
+          service: "pointToPoint",
+          timing: "scheduled",
+          pickupLocation: "Cairo Airport",
+          dropoffLocation: "Zamalek",
+          scheduledAt: SCHEDULED_AT,
+          passengers: 5,
+          luggage: 4,
+        });
+
+      expect(afterTwoRes.status).toBe(200);
+      expect(afterTwoRes.body.data.resultStatus).toBe("empty");
+      expect(afterTwoRes.body.data.emptyReason).toBe("availability");
+      expect(afterTwoRes.body.data.classes[0].available).toBe(false);
+      expect(afterTwoRes.body.data.classes[0].availableUnits).toBe(0);
+      expect(
+        afterTwoRes.body.data.classes[0].models.every(
+          (model: { available: boolean }) => !model.available,
+        ),
+      ).toBe(true);
+
+      const revalExhausted = await request(testApp)
+        .post("/api/v1/booking/revalidate")
+        .send({
+          service: "pointToPoint",
+          timing: "scheduled",
+          pickupLocation: "Cairo Airport",
+          dropoffLocation: "Zamalek",
+          scheduledAt: SCHEDULED_AT,
+          passengers: 5,
+          luggage: 4,
+          vehicleClassId: suvId,
+          vehicleModelId: modelIdBySlug.get("mercedes-v-class"),
+        });
+      expect(revalExhausted.status).toBe(409);
+      expect(revalExhausted.body.data.code).toBe("VEHICLE_UNAVAILABLE");
+    });
+
+    it("continues blocking availability via stable catalog IDs even after renaming class slug and model displayName", async () => {
+      const renameClass = await prisma.vehicleClass.create({
+        data: {
+          slug: `${TEST_SLUG_PREFIX}rename-old`,
+          nameEn: "Rename Test Class",
+          nameAr: "فئة إعادة تسمية",
+          nameFr: "Classe renommée",
+          maxPassengers: 8,
+          maxLuggage: 8,
+          baseFareCents: 21000,
+          hourlyRateCents: 9500,
+          isActive: true,
+          sortOrder: 95,
+        },
+      });
+      const [modelA, modelB] = await Promise.all([
+        prisma.vehicleModel.create({
+          data: {
+            vehicleClassId: renameClass.id,
+            slug: `${TEST_SLUG_PREFIX}rename-model-a`,
+            displayName: "Original Model Alpha",
+            priceDeltaCents: 1000,
+            isAvailable: true,
+          },
+        }),
+        prisma.vehicleModel.create({
+          data: {
+            vehicleClassId: renameClass.id,
+            slug: `${TEST_SLUG_PREFIX}rename-model-b`,
+            displayName: "Original Model Beta",
+            priceDeltaCents: 1200,
+            isAvailable: true,
+          },
+        }),
+      ]);
+
+      await createTestTrip({
+        reference: `${TEST_TRIP_REF_PREFIX}0099`,
+        vehicleClassId: renameClass.id,
+        vehicleModelId: modelA.id,
+        vehicleClassSlug: renameClass.slug,
+        vehicleClassNameSnapshot: renameClass.nameEn,
+        vehicleModelSnapshot: modelA.displayName,
+        status: "booked",
+        scheduledAt: new Date(SCHEDULED_AT),
+      });
+
+      // Rename BOTH vehicleClass.slug and vehicleModel.displayName after trip creation.
+      const renamedSlug = `${TEST_SLUG_PREFIX}rename-new`;
+      await prisma.vehicleClass.update({
+        where: { id: renameClass.id },
+        data: { slug: renamedSlug },
+      });
+      await prisma.vehicleModel.update({
+        where: { id: modelA.id },
+        data: { displayName: "Renamed Model Alpha 2028" },
+      });
+
+      const searchRes = await request(testApp)
+        .post("/api/v1/booking/search")
+        .send({
+          service: "pointToPoint",
+          timing: "scheduled",
+          pickupLocation: "Cairo Airport",
+          dropoffLocation: "Zamalek",
+          scheduledAt: SCHEDULED_AT,
+          passengers: 7,
+          luggage: 6,
+        });
+
+      expect(searchRes.status).toBe(200);
+      const foundClass = searchRes.body.data.classes.find(
+        (item: { id: string }) => item.id === renameClass.id,
+      );
+      expect(foundClass).toBeDefined();
+      expect(foundClass.slug).toBe(renamedSlug);
+      expect(foundClass.available).toBe(true);
+      expect(foundClass.availableUnits).toBe(1);
+      const foundModelA = foundClass.models.find(
+        (m: { id: string }) => m.id === modelA.id,
+      );
+      const foundModelB = foundClass.models.find(
+        (m: { id: string }) => m.id === modelB.id,
+      );
+      expect(foundModelA.available).toBe(false);
+      expect(foundModelB.available).toBe(true);
+
+      const revalBlockedModel = await request(testApp)
+        .post("/api/v1/booking/revalidate")
+        .send({
+          service: "pointToPoint",
+          timing: "scheduled",
+          pickupLocation: "Cairo Airport",
+          dropoffLocation: "Zamalek",
+          scheduledAt: SCHEDULED_AT,
+          passengers: 7,
+          luggage: 6,
+          vehicleClassId: renameClass.id,
+          vehicleModelId: modelA.id,
+        });
+      expect(revalBlockedModel.status).toBe(409);
+      expect(revalBlockedModel.body.data.code).toBe("VEHICLE_UNAVAILABLE");
+    });
+
+    it("enforces exact 72-hour hourly lookback boundary (T-71h blocks, T-72h does not block)", async () => {
+      const suvId = classIdBySlug.get("executive-suv")!;
+      const vClassId = modelIdBySlug.get("mercedes-v-class")!;
+      const targetStartMs = Date.parse(SCHEDULED_AT);
+
+      // 72h trip starting at T - 72h ends exactly at T -> half-open [start, end) does NOT overlap.
+      await createTestTrip({
+        reference: `${TEST_TRIP_REF_PREFIX}0072`,
+        vehicleClassId: suvId,
+        vehicleModelId: vClassId,
+        vehicleClassSlug: "executive-suv",
+        vehicleClassNameSnapshot: "Executive SUV",
+        vehicleModelSnapshot: "Mercedes-Benz V-Class",
+        service: "hourly",
+        hours: 72,
+        status: "inProgress",
+        scheduledAt: new Date(targetStartMs - 72 * 60 * 60 * 1000),
+      });
+
+      const boundaryRes = await request(testApp)
+        .post("/api/v1/booking/search")
+        .send({
+          service: "pointToPoint",
+          timing: "scheduled",
+          pickupLocation: "Cairo Airport",
+          dropoffLocation: "Zamalek",
+          scheduledAt: SCHEDULED_AT,
+          passengers: 5,
+          luggage: 4,
+        });
+      expect(boundaryRes.status).toBe(200);
+      expect(boundaryRes.body.data.classes[0].availableUnits).toBe(2);
+
+      // 72h trip starting at T - 71h ends at T + 1h -> overlaps [T, T + 2h) and blocks V-Class.
+      await createTestTrip({
+        reference: `${TEST_TRIP_REF_PREFIX}0071`,
+        vehicleClassId: suvId,
+        vehicleModelId: vClassId,
+        vehicleClassSlug: "executive-suv",
+        vehicleClassNameSnapshot: "Executive SUV",
+        vehicleModelSnapshot: "Mercedes-Benz V-Class",
+        service: "hourly",
+        hours: 72,
+        status: "inProgress",
+        scheduledAt: new Date(targetStartMs - 71 * 60 * 60 * 1000),
+      });
+
+      const overlappingRes = await request(testApp)
+        .post("/api/v1/booking/search")
+        .send({
+          service: "pointToPoint",
+          timing: "scheduled",
+          pickupLocation: "Cairo Airport",
+          dropoffLocation: "Zamalek",
+          scheduledAt: SCHEDULED_AT,
+          passengers: 5,
+          luggage: 4,
+        });
+      expect(overlappingRes.status).toBe(200);
+      expect(overlappingRes.body.data.classes[0].availableUnits).toBe(1);
+      const vClass = overlappingRes.body.data.classes[0].models.find(
+        (m: { id: string }) => m.id === vClassId,
+      );
+      expect(vClass.available).toBe(false);
+    });
+
+    it("fails explicitly with 500 MIXED_CATALOG_CURRENCIES when eligible catalog rows have mixed currencies", async () => {
+      await prisma.vehicleClass.create({
+        data: {
+          slug: `${TEST_SLUG_PREFIX}eur-class`,
+          nameEn: "Euro Test Class",
+          nameAr: "فئة يورو",
+          nameFr: "Classe Euro",
+          maxPassengers: 4,
+          maxLuggage: 3,
+          baseFareCents: 12000,
+          hourlyRateCents: 6000,
+          currency: "EUR",
+          isActive: true,
+          sortOrder: 98,
+        },
+      });
+
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const res = await request(testApp).post("/api/v1/booking/search").send({
+          service: "pointToPoint",
+          timing: "scheduled",
+          pickupLocation: "Cairo Airport",
+          dropoffLocation: "Zamalek",
+          scheduledAt: SCHEDULED_AT,
+          passengers: 2,
+          luggage: 1,
+        });
+        expect(res.status).toBe(500);
+        expect(res.body.status).toBe("error");
+        expect(res.body.code).toBe("MIXED_CATALOG_CURRENCIES");
+      } finally {
+        errorSpy.mockRestore();
+      }
     });
   });
 });

@@ -60,6 +60,9 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Validate Prisma schema
+        run: pnpm exec prisma validate
+
       - name: Generate Prisma client
         run: pnpm db:generate
 
@@ -78,5 +81,34 @@ jobs:
       - name: Apply database migrations
         run: pnpm db:migrate:deploy
 
+      - name: Verify migration status
+        run: pnpm exec prisma migrate status
+
+      - name: Verify schema and migration parity
+        run: pnpm exec prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --exit-code
+
       - name: Run integration tests
         run: pnpm test
+
+      - name: Verify seed refuses production
+        run: |
+          set +e
+          OUTPUT=$(NODE_ENV=production DATABASE_URL="postgresql://invalid:invalid@127.0.0.1:1/unused" SEED_DEV_PASSWORD=CiOnlyStrongPassword123! pnpm db:seed 2>&1)
+          STATUS=$?
+          set -e
+          echo "$OUTPUT"
+          if [ "$STATUS" -eq 0 ]; then
+            echo "ERROR: seed script unexpectedly succeeded in production"
+            exit 1
+          fi
+          if ! echo "$OUTPUT" | grep -Fq "Refusing to run development seed script when NODE_ENV is production"; then
+            echo "ERROR: expected production refusal message not found"
+            exit 1
+          fi
+
+      - name: Verify seed idempotency
+        env:
+          SEED_DEV_PASSWORD: CiOnlyStrongPassword123!
+        run: |
+          pnpm db:seed
+          pnpm db:seed

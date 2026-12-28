@@ -2,6 +2,7 @@ import dotenv from "dotenv";
 import net from "node:net";
 import path from "node:path";
 import { z } from "zod";
+import { parseDurationToMs } from "../utils/duration.js";
 
 const isTestRuntime =
   process.env.NODE_ENV === "test" || Boolean(process.env.VITEST);
@@ -20,19 +21,24 @@ const PLACEHOLDER_OTP_PEPPERS = new Set([
   "replace-with-at-least-32-random-otp-pepper-characters",
 ]);
 
+const PLACEHOLDER_JWT_SECRETS = new Set([
+  "replace-with-at-least-32-random-characters-in-your-env",
+  "ci-only-masar-jwt-secret-key-never-used-in-production",
+]);
+
 const MAX_TRUST_PROXY_HOPS = 10;
 
 const TRUSTED_PROXY_PRESETS = new Set(["loopback", "linklocal", "uniquelocal"]);
 
 export type TrustProxySetting = false | number | string;
 
-function isWeakOrPlaceholderOtpPepper(value: string): boolean {
+function isWeakOrPlaceholderSecret(
+  value: string,
+  knownPlaceholders: ReadonlySet<string>,
+): boolean {
   const trimmed = value.trim();
   const lowered = trimmed.toLowerCase();
-  if (
-    PLACEHOLDER_OTP_PEPPERS.has(lowered) ||
-    lowered.startsWith("replace-with")
-  ) {
+  if (knownPlaceholders.has(lowered) || lowered.startsWith("replace-with")) {
     return true;
   }
   return new Set(trimmed).size < 6;
@@ -169,15 +175,61 @@ export const envSchema = z
         "DATABASE_URL must be a PostgreSQL connection string",
       ),
     FRONTEND_ORIGIN: z
-      .url("FRONTEND_ORIGIN must be a valid URL")
-      .refine(
-        (value) => value.startsWith("http://") || value.startsWith("https://"),
-        "FRONTEND_ORIGIN must use http or https",
-      ),
+      .string()
+      .trim()
+      .pipe(z.url("FRONTEND_ORIGIN must be a valid URL"))
+      .superRefine((value, ctx) => {
+        let parsed: URL;
+        try {
+          parsed = new URL(value);
+        } catch {
+          ctx.addIssue({
+            code: "custom",
+            message: "FRONTEND_ORIGIN must be a valid URL",
+          });
+          return;
+        }
+
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+          ctx.addIssue({
+            code: "custom",
+            message: "FRONTEND_ORIGIN must use http or https",
+          });
+        }
+
+        if (parsed.username !== "" || parsed.password !== "") {
+          ctx.addIssue({
+            code: "custom",
+            message: "FRONTEND_ORIGIN must not include credentials",
+          });
+        }
+
+        if (
+          parsed.pathname !== "/" ||
+          parsed.search !== "" ||
+          parsed.hash !== "" ||
+          value.includes("?") ||
+          value.includes("#")
+        ) {
+          ctx.addIssue({
+            code: "custom",
+            message:
+              "FRONTEND_ORIGIN must be a bare origin without path, query, or hash",
+          });
+        }
+      })
+      .transform((value) => new URL(value).origin),
     JWT_SECRET: z
       .string()
       .min(32, "JWT_SECRET must be at least 32 characters long"),
-    JWT_EXPIRES_IN: z.string().min(1).default("7d"),
+    JWT_EXPIRES_IN: z
+      .string()
+      .trim()
+      .default("7d")
+      .refine(
+        (value) => parseDurationToMs(value) !== undefined,
+        'JWT_EXPIRES_IN must be a positive duration with unit (e.g. "15m", "12h", "7d")',
+      ),
     COOKIE_NAME: z.string().min(1).default("masar_session"),
     OTP_PEPPER: z.preprocess(
       (value) =>
@@ -196,6 +248,23 @@ export const envSchema = z
   })
   .superRefine((data, ctx) => {
     if (data.NODE_ENV === "production") {
+      if (isWeakOrPlaceholderSecret(data.JWT_SECRET, PLACEHOLDER_JWT_SECRETS)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["JWT_SECRET"],
+          message:
+            "JWT_SECRET cannot be a placeholder or low-entropy value in production",
+        });
+      }
+
+      if (new URL(data.FRONTEND_ORIGIN).protocol !== "https:") {
+        ctx.addIssue({
+          code: "custom",
+          path: ["FRONTEND_ORIGIN"],
+          message: "FRONTEND_ORIGIN must use https:// in production",
+        });
+      }
+
       if (!data.OTP_PEPPER) {
         ctx.addIssue({
           code: "custom",
@@ -203,7 +272,9 @@ export const envSchema = z
           message:
             "OTP_PEPPER is required in production and must be at least 32 characters long",
         });
-      } else if (isWeakOrPlaceholderOtpPepper(data.OTP_PEPPER)) {
+      } else if (
+        isWeakOrPlaceholderSecret(data.OTP_PEPPER, PLACEHOLDER_OTP_PEPPERS)
+      ) {
         ctx.addIssue({
           code: "custom",
           path: ["OTP_PEPPER"],

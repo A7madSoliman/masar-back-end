@@ -205,7 +205,6 @@ export async function evaluateFleetAvailability(
   }
 
   const classIds = classes.map((item) => item.id);
-  const classSlugs = classes.map((item) => item.slug);
   const queryStart = new Date(window.startMs - MAX_BOOKING_DURATION_MS);
   const queryEnd = new Date(window.endMs);
 
@@ -229,13 +228,13 @@ export async function evaluateFleetAvailability(
   const activeTrips = await db.trip.findMany({
     where: {
       status: { in: ["booked", "inProgress"] },
-      vehicleClassSlug: { in: classSlugs },
+      vehicleClassId: { in: classIds },
       scheduledAt: { gte: queryStart, lt: queryEnd },
     },
     select: {
       id: true,
-      vehicleClassSlug: true,
-      vehicleModelSnapshot: true,
+      vehicleClassId: true,
+      vehicleModelId: true,
       service: true,
       hours: true,
       scheduledAt: true,
@@ -274,18 +273,11 @@ export async function evaluateFleetAvailability(
     }
 
     for (const trip of overlappingTrips) {
-      if (trip.vehicleClassSlug !== vehicleClass.slug) {
+      if (trip.vehicleClassId !== vehicleClass.id) {
         continue;
       }
-      const matchedModel = trip.vehicleModelSnapshot
-        ? activeModels.find(
-            (model) =>
-              model.displayName === trip.vehicleModelSnapshot ||
-              model.slug === trip.vehicleModelSnapshot,
-          )
-        : undefined;
-      if (matchedModel) {
-        conflictedModelIds.add(matchedModel.id);
+      if (trip.vehicleModelId && activeModelIds.has(trip.vehicleModelId)) {
+        conflictedModelIds.add(trip.vehicleModelId);
       } else {
         classOnlyConflicts += 1;
       }
@@ -563,6 +555,18 @@ export function createBookingQuoteService(
       },
     );
 
+    const distinctCurrencies = new Set(classes.map((item) => item.currency));
+    if (distinctCurrencies.size > 1) {
+      throw new AppError({
+        statusCode: 500,
+        jsendStatus: "error",
+        code: "MIXED_CATALOG_CURRENCIES",
+        message: "Fleet catalog contains inconsistent currencies",
+      });
+    }
+    const resolvedCurrency =
+      distinctCurrencies.values().next().value ?? DEFAULT_CURRENCY;
+
     const hasAnyAvailable = classes.some((item) => item.available);
     const resultStatus = hasAnyAvailable ? "ready" : "empty";
     const emptyReason =
@@ -577,7 +581,7 @@ export function createBookingQuoteService(
       emptyReason,
       pricingKind: input.packageId != null ? "fixedPackage" : "customQuote",
       packageId: input.packageId ?? null,
-      currency: DEFAULT_CURRENCY,
+      currency: resolvedCurrency,
       service: input.service,
       timing: input.timing,
       scheduledAt: effectiveScheduledAt.toISOString(),
