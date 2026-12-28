@@ -1,34 +1,8 @@
 import type { CookieOptions, Response } from "express";
 import { env } from "../config/env.js";
+import { parseDurationToMs } from "./duration.js";
 
-const UNIT_TO_MS: Record<string, number> = {
-  s: 1000,
-  m: 60 * 1000,
-  h: 60 * 60 * 1000,
-  d: 24 * 60 * 60 * 1000,
-};
-
-export function parseDurationToMs(duration: string): number | undefined {
-  const trimmed = duration.trim();
-  const match = /^(\d+)\s*([smhd])?$/i.exec(trimmed);
-  if (!match) {
-    return undefined;
-  }
-  const amountText = match[1];
-  if (!amountText) {
-    return undefined;
-  }
-  const amount = Number.parseInt(amountText, 10);
-  if (!Number.isFinite(amount) || amount <= 0) {
-    return undefined;
-  }
-  const unit = (match[2] ?? "s").toLowerCase();
-  const multiplier = UNIT_TO_MS[unit];
-  if (!multiplier) {
-    return undefined;
-  }
-  return amount * multiplier;
-}
+export { parseDurationToMs };
 
 export function getAuthCookieOptions(options: {
   isProduction: boolean;

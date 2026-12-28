@@ -81,6 +81,9 @@ export function createApp(options: CreateAppOptions = {}): Express {
   app.use(cookieParser());
   app.use(express.json({ limit: "100kb" }));
 
+  // Mount /health before baseline rate limiting so infrastructure probes cannot trigger 429.
+  app.use("/health", healthRouter);
+
   app.use(
     createBaselineRateLimiter(shouldEnableRateLimit, {
       windowMs: options.rateLimit?.windowMs,
@@ -88,7 +91,6 @@ export function createApp(options: CreateAppOptions = {}): Express {
     }),
   );
 
-  app.use("/health", healthRouter);
   app.use(
     "/api/v1/auth",
     createAuthRouter({

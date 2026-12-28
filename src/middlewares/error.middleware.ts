@@ -8,15 +8,85 @@ export interface ErrorMiddlewareOptions {
   isProduction: boolean;
 }
 
-function isMalformedJsonError(err: unknown): err is SyntaxError {
-  if (!(err instanceof SyntaxError)) {
-    return false;
+interface MappedClientError {
+  statusCode: number;
+  code: string;
+  message: string;
+}
+
+const KNOWN_BODY_PARSER_4XX_TYPES = new Set([
+  "request.aborted",
+  "request.size.invalid",
+  "stream.encoding.set",
+  "stream.not.readable",
+  "parameters.too.many",
+]);
+
+function resolveBodyParserError(err: unknown): MappedClientError | null {
+  if (typeof err !== "object" || err === null) {
+    return null;
   }
-  const candidate = err as { status?: unknown; type?: unknown };
-  return (
-    candidate.status === 400 &&
-    (candidate.type === "entity.parse.failed" || "body" in err)
-  );
+
+  const candidate = err as {
+    status?: unknown;
+    statusCode?: unknown;
+    type?: unknown;
+    expose?: unknown;
+  };
+  const type = typeof candidate.type === "string" ? candidate.type : null;
+  const status =
+    typeof candidate.status === "number"
+      ? candidate.status
+      : typeof candidate.statusCode === "number"
+        ? candidate.statusCode
+        : null;
+
+  if (
+    type === "entity.parse.failed" ||
+    (err instanceof SyntaxError && status === 400 && "body" in err)
+  ) {
+    return {
+      statusCode: 400,
+      code: "INVALID_JSON",
+      message: "Malformed JSON request body",
+    };
+  }
+
+  if (type === "entity.too.large" || status === 413) {
+    return {
+      statusCode: 413,
+      code: "PAYLOAD_TOO_LARGE",
+      message: "Request payload exceeds the maximum allowed size",
+    };
+  }
+
+  if (
+    type === "charset.unsupported" ||
+    type === "encoding.unsupported" ||
+    status === 415
+  ) {
+    return {
+      statusCode: 415,
+      code: "UNSUPPORTED_MEDIA_TYPE",
+      message: "Unsupported request charset or content encoding",
+    };
+  }
+
+  if (
+    status !== null &&
+    status >= 400 &&
+    status < 500 &&
+    ((type !== null && KNOWN_BODY_PARSER_4XX_TYPES.has(type)) ||
+      (type !== null && candidate.expose === true))
+  ) {
+    return {
+      statusCode: status,
+      code: "INVALID_REQUEST",
+      message: "Invalid request payload",
+    };
+  }
+
+  return null;
 }
 
 function getPrismaErrorCode(err: unknown): string | null {
@@ -99,11 +169,12 @@ export function createErrorMiddleware(
       return;
     }
 
-    if (isMalformedJsonError(err)) {
-      res.status(400).json(
+    const bodyParserError = resolveBodyParserError(err);
+    if (bodyParserError) {
+      res.status(bodyParserError.statusCode).json(
         jsendFail({
-          code: "INVALID_JSON",
-          message: "Malformed JSON request body",
+          code: bodyParserError.code,
+          message: bodyParserError.message,
         }),
       );
       return;
