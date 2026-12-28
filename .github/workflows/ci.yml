@@ -92,8 +92,17 @@ jobs:
 
       - name: Verify seed refuses production
         run: |
-          if NODE_ENV=production SEED_DEV_PASSWORD=CiOnlyStrongPassword123! pnpm db:seed; then
+          set +e
+          OUTPUT=$(NODE_ENV=production DATABASE_URL="" SEED_DEV_PASSWORD=CiOnlyStrongPassword123! pnpm db:seed 2>&1)
+          STATUS=$?
+          set -e
+          echo "$OUTPUT"
+          if [ "$STATUS" -eq 0 ]; then
             echo "ERROR: seed script unexpectedly succeeded in production"
+            exit 1
+          fi
+          if ! echo "$OUTPUT" | grep -Fq "Refusing to run development seed script when NODE_ENV is production"; then
+            echo "ERROR: expected production refusal message not found"
             exit 1
           fi
 

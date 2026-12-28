@@ -10,6 +10,7 @@ FROM "vehicle_classes" AS vc
 WHERE t."vehicle_class_id" IS NULL
   AND t."vehicle_class_slug" = vc."slug";
 
+-- Pass 1: Exact slug match for vehicle_model_id (vehicle_models.slug is UNIQUE)
 UPDATE "trips" AS t
 SET "vehicle_model_id" = vm."id"
 FROM "vehicle_models" AS vm
@@ -17,10 +18,25 @@ WHERE t."vehicle_model_id" IS NULL
   AND t."vehicle_class_id" IS NOT NULL
   AND t."vehicle_model_snapshot" IS NOT NULL
   AND vm."vehicle_class_id" = t."vehicle_class_id"
-  AND (
-    vm."display_name" = t."vehicle_model_snapshot"
-    OR vm."slug" = t."vehicle_model_snapshot"
-  );
+  AND vm."slug" = t."vehicle_model_snapshot";
+
+-- Pass 2: Unambiguous display_name match within the same class (leaves ambiguous rows NULL)
+UPDATE "trips" AS t
+SET "vehicle_model_id" = matched."model_id"
+FROM (
+  SELECT
+    "vehicle_class_id",
+    "display_name",
+    MIN("id"::text)::uuid AS "model_id"
+  FROM "vehicle_models"
+  GROUP BY "vehicle_class_id", "display_name"
+  HAVING COUNT(*) = 1
+) AS matched
+WHERE t."vehicle_model_id" IS NULL
+  AND t."vehicle_class_id" IS NOT NULL
+  AND t."vehicle_model_snapshot" IS NOT NULL
+  AND matched."vehicle_class_id" = t."vehicle_class_id"
+  AND matched."display_name" = t."vehicle_model_snapshot";
 
 -- AddForeignKey
 ALTER TABLE "trips"

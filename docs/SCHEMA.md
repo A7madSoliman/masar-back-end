@@ -112,6 +112,8 @@ Membership link between `organizations` and `users` (Single Identity), supportin
 - `UNIQUE (organization_id, invited_email)` — prevents duplicate invites across all statuses (`active`, `pending`, `disabled`)
 - Partial unique index: `UNIQUE (organization_id, user_id) WHERE user_id IS NOT NULL` — one membership record per user per organization
 - Index: `(organization_id, status, role)` — fast roster filtering and transactional Last Active Admin counting
+- Index: `(user_id, status)` — fast Single Identity membership lookups (`/auth/me`, `/account/profile`, corporate tenant guards)
+- Index: `(invited_email, status)` — fast pending invitation activation during email verification and Google OAuth
 
 ---
 
@@ -202,6 +204,7 @@ Temporary expiring reservation hold created after availability revalidation and 
 
 - `(status, expires_at)` — expiry sweeps and hold validation
 - `(user_id, status)` — ownership lookups
+- Partial composite index (`booking_holds_active_class_scheduled_idx`): `(vehicle_class_id, scheduled_at) WHERE status = 'active'` — sargable fleet availability overlap scans
 
 ---
 
@@ -227,6 +230,8 @@ Immutable confirmed booking record produced atomically on successful prepaid pay
 | `hours`                       | `INTEGER`      | `NULL`                                                                             |
 | `scheduled_at`                | `TIMESTAMPTZ`  | `NOT NULL` (UTC; displayed in `Africa/Cairo`)                                      |
 | `booked_at`                   | `TIMESTAMPTZ`  | `NOT NULL DEFAULT NOW()` (UTC; drives `STM-YYYY-MM` statement month)               |
+| `vehicle_class_id`            | `UUID`         | `NULL`, FK → `vehicle_classes(id)` (`ON DELETE RESTRICT`) — stable availability ID |
+| `vehicle_model_id`            | `UUID`         | `NULL`, FK → `vehicle_models(id)` (`ON DELETE RESTRICT`) — stable availability ID  |
 | `vehicle_class_slug`          | `VARCHAR(40)`  | `NOT NULL` (frozen snapshot)                                                       |
 | `vehicle_class_name_snapshot` | `VARCHAR(80)`  | `NOT NULL` (frozen snapshot)                                                       |
 | `vehicle_model_snapshot`      | `VARCHAR(120)` | `NULL` (only when scheduled with specific model)                                   |
@@ -254,6 +259,7 @@ Immutable confirmed booking record produced atomically on successful prepaid pay
 - `(organization_id, booked_at DESC)` — corporate trips & derived `STM-YYYY-MM` statements
 - `(organization_id, requester_member_id, booked_at DESC)` — employee-scoped trip list
 - `(status)` — lifecycle filtering
+- Partial composite index (`trips_active_class_scheduled_idx`): `(vehicle_class_id, scheduled_at) WHERE status IN ('booked', 'inProgress')` — sargable fleet availability overlap scans by stable catalog ID
 
 ---
 

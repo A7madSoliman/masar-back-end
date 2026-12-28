@@ -175,11 +175,50 @@ export const envSchema = z
         "DATABASE_URL must be a PostgreSQL connection string",
       ),
     FRONTEND_ORIGIN: z
-      .url("FRONTEND_ORIGIN must be a valid URL")
-      .refine((value) => {
-        const protocol = new URL(value).protocol;
-        return protocol === "http:" || protocol === "https:";
-      }, "FRONTEND_ORIGIN must use http or https"),
+      .string()
+      .trim()
+      .pipe(z.url("FRONTEND_ORIGIN must be a valid URL"))
+      .superRefine((value, ctx) => {
+        let parsed: URL;
+        try {
+          parsed = new URL(value);
+        } catch {
+          ctx.addIssue({
+            code: "custom",
+            message: "FRONTEND_ORIGIN must be a valid URL",
+          });
+          return;
+        }
+
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+          ctx.addIssue({
+            code: "custom",
+            message: "FRONTEND_ORIGIN must use http or https",
+          });
+        }
+
+        if (parsed.username !== "" || parsed.password !== "") {
+          ctx.addIssue({
+            code: "custom",
+            message: "FRONTEND_ORIGIN must not include credentials",
+          });
+        }
+
+        if (
+          parsed.pathname !== "/" ||
+          parsed.search !== "" ||
+          parsed.hash !== "" ||
+          value.includes("?") ||
+          value.includes("#")
+        ) {
+          ctx.addIssue({
+            code: "custom",
+            message:
+              "FRONTEND_ORIGIN must be a bare origin without path, query, or hash",
+          });
+        }
+      })
+      .transform((value) => new URL(value).origin),
     JWT_SECRET: z
       .string()
       .min(32, "JWT_SECRET must be at least 32 characters long"),

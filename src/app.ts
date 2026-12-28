@@ -7,7 +7,10 @@ import { env } from "./config/env.js";
 import type { TrustProxySetting } from "./config/env.js";
 import { createErrorMiddleware } from "./middlewares/error.middleware.js";
 import { notFoundMiddleware } from "./middlewares/not-found.middleware.js";
-import { createBaselineRateLimiter } from "./middlewares/rate-limit.middleware.js";
+import {
+  createBaselineRateLimiter,
+  createHealthRateLimiter,
+} from "./middlewares/rate-limit.middleware.js";
 import { createAccountRouter } from "./routes/account.routes.js";
 import { createAuthRouter } from "./routes/auth.routes.js";
 import { createBookingRouter } from "./routes/booking.routes.js";
@@ -24,6 +27,7 @@ export interface CreateAppOptions {
   rateLimit?: {
     windowMs?: number;
     baselineLimit?: number;
+    healthLimit?: number;
     authMutationLimit?: number;
     accountAuthMutationLimit?: number;
     otpLimit?: number;
@@ -81,8 +85,16 @@ export function createApp(options: CreateAppOptions = {}): Express {
   app.use(cookieParser());
   app.use(express.json({ limit: "100kb" }));
 
-  // Mount /health before baseline rate limiting so infrastructure probes cannot trigger 429.
-  app.use("/health", healthRouter);
+  // Mount /health with its own high-ceiling limiter before baseline limiting
+  // so infrastructure probes never contend with general API traffic.
+  app.use(
+    "/health",
+    createHealthRateLimiter(shouldEnableRateLimit, {
+      windowMs: options.rateLimit?.windowMs,
+      limit: options.rateLimit?.healthLimit,
+    }),
+    healthRouter,
+  );
 
   app.use(
     createBaselineRateLimiter(shouldEnableRateLimit, {
