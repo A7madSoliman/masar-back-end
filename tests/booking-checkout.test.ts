@@ -1818,8 +1818,8 @@ describe("BE-004 Expiring Holds & Atomic Prepaid Checkout", () => {
       const res = await checkoutViaApi(app, holdId, key, {
         cookie: personalUserA.cookie,
       });
-      expect(res.status).toBe(410);
-      expect(res.body.data.code).toBe("HOLD_EXPIRED");
+      expect(res.status).toBe(409);
+      expect(res.body.data.code).toBe("PAYMENT_RECONCILIATION_PENDING");
       expect(calls).toHaveLength(1);
 
       const [holdRow, payments, tripsCount, receiptsCount] = await Promise.all([
@@ -2109,7 +2109,7 @@ describe("BE-004 Expiring Holds & Atomic Prepaid Checkout", () => {
           errorMessage: "Simulated upstream gateway timeout",
         });
 
-        // 2. Stage-3 slow capture expiry -> 410 with payment_reconciliation_required log.
+        // 2. Stage-3 slow capture expiry -> 409 PAYMENT_RECONCILIATION_PENDING with payment_reconciliation_required log.
         errorSpy.mockClear();
         const slowGateway = createScriptedGateway(() => {
           currentNowMs =
@@ -2131,10 +2131,10 @@ describe("BE-004 Expiring Holds & Atomic Prepaid Checkout", () => {
         );
         const hold2Id = hold2Res.body.data.hold.id as string;
 
-        const res410 = await checkoutViaApi(
+        const res409 = await checkoutViaApi(
           slowApp,
           hold2Id,
-          `${TEST_IDEMPOTENCY_PREFIX}log-410`,
+          `${TEST_IDEMPOTENCY_PREFIX}log-409-reconcile`,
           {
             cookie: personalUserA.cookie,
             body: {
@@ -2147,7 +2147,8 @@ describe("BE-004 Expiring Holds & Atomic Prepaid Checkout", () => {
             },
           },
         );
-        expect(res410.status).toBe(410);
+        expect(res409.status).toBe(409);
+        expect(res409.body.data.code).toBe("PAYMENT_RECONCILIATION_PENDING");
 
         const payment2 = await prisma.payment.findFirst({
           where: { bookingHoldId: hold2Id },
@@ -2322,8 +2323,8 @@ describe("BE-004 Expiring Holds & Atomic Prepaid Checkout", () => {
       }
 
       const checkoutRes = await checkoutPromise;
-      expect(checkoutRes.status).toBe(410);
-      expect(checkoutRes.body.data.code).toBe("HOLD_EXPIRED");
+      expect(checkoutRes.status).toBe(409);
+      expect(checkoutRes.body.data.code).toBe("PAYMENT_RECONCILIATION_PENDING");
 
       // Because Stage 3 refused to confirm past expiry after acquiring the class
       // lock, personalUserB can cleanly claim the single unit with zero oversell.
@@ -2355,6 +2356,78 @@ describe("BE-004 Expiring Holds & Atomic Prepaid Checkout", () => {
       ]);
       expect(activeTrips).toBe(0);
       expect(activeHolds).toBe(1);
+    });
+
+    it("returns 409 PAYMENT_RECONCILIATION_PENDING, persists providerReference, and logs hold_released_during_capture when a hold is released mid-capture", async () => {
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const { gateway, calls } = createScriptedGateway(
+          async (chargeRequest) => {
+            await prisma.bookingHold.update({
+              where: { id: chargeRequest.holdId },
+              data: { status: "released" },
+            });
+            return {
+              status: "succeeded",
+              provider: "test-gateway",
+              providerReference: "test_released_during_capture",
+              card: { brand: "visa", last4: "4242" },
+            };
+          },
+        );
+        const app = createCustomBookingApp({ paymentGateway: gateway });
+        const holdRes = await createHoldViaApi(app, {}, personalUserA.cookie);
+        expect(holdRes.status).toBe(201);
+        const holdId = holdRes.body.data.hold.id as string;
+
+        const res = await checkoutViaApi(
+          app,
+          holdId,
+          `${TEST_IDEMPOTENCY_PREFIX}released-during-charge`,
+          { cookie: personalUserA.cookie },
+        );
+        expect(res.status).toBe(409);
+        expect(res.body.data.code).toBe("PAYMENT_RECONCILIATION_PENDING");
+        expect(calls).toHaveLength(1);
+
+        const [holdRow, payments, tripCount] = await Promise.all([
+          prisma.bookingHold.findUnique({
+            where: { id: holdId },
+            select: { status: true },
+          }),
+          prisma.payment.findMany({ where: { bookingHoldId: holdId } }),
+          prisma.trip.count({ where: { bookingHoldId: holdId } }),
+        ]);
+        expect(holdRow?.status).toBe("released");
+        expect(payments).toHaveLength(1);
+        expect(payments[0]).toMatchObject({
+          status: "pending",
+          provider: "test-gateway",
+          providerReference: "test_released_during_capture",
+          tripId: null,
+        });
+        expect(tripCount).toBe(0);
+
+        const reconcileLog = errorSpy.mock.calls.find(
+          (args) =>
+            typeof args[1] === "object" &&
+            args[1] !== null &&
+            (args[1] as Record<string, unknown>).event ===
+              "payment_reconciliation_required",
+        );
+        expect(reconcileLog).toBeDefined();
+        expect(reconcileLog?.[1]).toMatchObject({
+          event: "payment_reconciliation_required",
+          paymentId: payments[0]?.id,
+          holdId,
+          provider: "test-gateway",
+          providerReference: "test_released_during_capture",
+          reason: "hold_released_during_capture",
+          metadataPersisted: true,
+        });
+      } finally {
+        errorSpy.mockRestore();
+      }
     });
 
     it("validates Idempotency-Key replay payloads with a stored request fingerprint and falls back safely for legacy null rows", async () => {
