@@ -17,6 +17,7 @@ import { createCorporateInvitesService } from "../services/corporate-invites.ser
 import { createCorporateMembersService } from "../services/corporate-members.service.js";
 import { createCorporateStatementsService } from "../services/corporate-statements.service.js";
 import { createCorporateTripsService } from "../services/corporate-trips.service.js";
+import type { MailTransport } from "../services/mail/mail-transport.js";
 import type { CorporateInviteDispatcher } from "../services/notification.service.js";
 import {
   acceptCorporateInviteBodySchema,
@@ -40,6 +41,8 @@ export interface CorporateRouterOptions {
   inviteTtlMs?: number;
   inviteResendCooldownMs?: number;
   inviteDispatcher?: CorporateInviteDispatcher;
+  mailTransport?: MailTransport;
+  frontendOrigin?: string;
   enableRateLimit?: boolean;
   rateLimitWindowMs?: number;
   corporateInviteLimit?: number;
@@ -67,6 +70,8 @@ export function createCorporateRouter(
     inviteTtlMs: options.inviteTtlMs,
     inviteResendCooldownMs: options.inviteResendCooldownMs,
     inviteDispatcher: options.inviteDispatcher,
+    mailTransport: options.mailTransport,
+    frontendOrigin: options.frontendOrigin,
   });
 
   const controller = createCorporateController({

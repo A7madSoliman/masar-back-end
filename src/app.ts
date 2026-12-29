@@ -17,6 +17,8 @@ import { createBookingRouter } from "./routes/booking.routes.js";
 import { createCorporateRouter } from "./routes/corporate.routes.js";
 import { healthRouter } from "./routes/health.routes.js";
 import type { GoogleIdTokenVerifier } from "./services/auth.service.js";
+import { createDefaultMailTransport } from "./services/mail/mail-transport.js";
+import type { MailTransport } from "./services/mail/mail-transport.js";
 import type {
   CorporateInviteDispatcher,
   OtpDispatcher,
@@ -65,6 +67,9 @@ export interface CreateAppOptions {
     inviteResendCooldownMs?: number;
     inviteDispatcher?: CorporateInviteDispatcher;
   };
+  mail?: {
+    transport?: MailTransport;
+  };
   registerExtraRoutes?: (app: Express) => void;
 }
 
@@ -73,6 +78,9 @@ export function createApp(options: CreateAppOptions = {}): Express {
   const isProduction = nodeEnv === "production";
   const allowedOrigin = options.frontendOrigin ?? env.FRONTEND_ORIGIN;
   const shouldEnableRateLimit = options.enableRateLimit ?? nodeEnv !== "test";
+  const mailTransport =
+    options.mail?.transport ??
+    createDefaultMailTransport({ ...env, NODE_ENV: nodeEnv });
 
   const app = express();
 
@@ -134,6 +142,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
       jwtExpiresIn: options.auth?.jwtExpiresIn,
       otpPepper: options.auth?.otpPepper,
       otpDispatcher: options.auth?.otpDispatcher,
+      mailTransport,
       otpResendCooldownMs: options.auth?.otpResendCooldownMs,
       googleClientId: options.auth?.googleClientId,
       verifyGoogleIdToken: options.auth?.verifyGoogleIdToken,
@@ -187,6 +196,8 @@ export function createApp(options: CreateAppOptions = {}): Express {
       inviteTtlMs: options.corporate?.inviteTtlMs,
       inviteResendCooldownMs: options.corporate?.inviteResendCooldownMs,
       inviteDispatcher: options.corporate?.inviteDispatcher,
+      mailTransport,
+      frontendOrigin: allowedOrigin,
     }),
   );
 
@@ -198,4 +209,5 @@ export function createApp(options: CreateAppOptions = {}): Express {
   return app;
 }
 
-export const app = createApp();
+export const defaultMailTransport = createDefaultMailTransport(env);
+export const app = createApp({ mail: { transport: defaultMailTransport } });

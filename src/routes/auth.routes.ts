@@ -15,6 +15,7 @@ import {
 import { validateRequest } from "../middlewares/validate.middleware.js";
 import { createAuthService } from "../services/auth.service.js";
 import type { GoogleIdTokenVerifier } from "../services/auth.service.js";
+import type { MailTransport } from "../services/mail/mail-transport.js";
 import type { OtpDispatcher } from "../services/notification.service.js";
 import {
   forgotPasswordBodySchema,
@@ -38,6 +39,7 @@ export interface AuthRouterOptions {
   accountOtpLimit?: number;
   rateLimitWindowMs?: number;
   otpDispatcher?: OtpDispatcher;
+  mailTransport?: MailTransport;
   otpResendCooldownMs?: number;
   googleClientId?: string;
   verifyGoogleIdToken?: GoogleIdTokenVerifier;
@@ -57,6 +59,7 @@ export function createAuthRouter(options: AuthRouterOptions = {}): Router {
     jwtExpiresIn,
     otpPepper: options.otpPepper,
     otpDispatcher: options.otpDispatcher,
+    mailTransport: options.mailTransport,
     otpResendCooldownMs: options.otpResendCooldownMs,
     googleClientId: options.googleClientId,
     verifyGoogleIdToken: options.verifyGoogleIdToken,

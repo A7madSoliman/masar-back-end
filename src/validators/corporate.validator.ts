@@ -144,6 +144,7 @@ export const inviteCorporateMemberBodySchema = z
     email: normalizedEmailSchema,
     role: z.enum(CORPORATE_ROLES).default("employee"),
     fullName: optionalFullNameSchema,
+    locale: z.enum(["ar", "en", "fr"]).optional(),
   })
   .strict();
 

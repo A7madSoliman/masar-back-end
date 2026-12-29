@@ -25,8 +25,12 @@ import {
   type CorporateMemberSummaryDto,
   type MemberDtoRow,
 } from "./corporate-members.service.js";
+import type { SupportedEmailLocale } from "../utils/email-sanitize.js";
+import { redactMailError } from "./mail/mail-transport.js";
+import type { MailTransport } from "./mail/mail-transport.js";
 import {
   createDefaultCorporateInviteDispatcher,
+  createEmailDeliveryUnavailableError,
   type CorporateInviteDispatcher,
 } from "./notification.service.js";
 
@@ -40,6 +44,8 @@ export interface CorporateInvitesServiceOptions {
   inviteTtlMs?: number;
   inviteResendCooldownMs?: number;
   inviteDispatcher?: CorporateInviteDispatcher;
+  mailTransport?: MailTransport;
+  frontendOrigin?: string;
 }
 
 function createInvalidInviteError(): AppError {
@@ -83,12 +89,35 @@ export function createCorporateInvitesService(
   const inviteResendCooldownMs =
     options.inviteResendCooldownMs ?? DEFAULT_INVITE_RESEND_COOLDOWN_MS;
   const inviteDispatcher =
-    options.inviteDispatcher ?? createDefaultCorporateInviteDispatcher(nodeEnv);
+    options.inviteDispatcher ??
+    createDefaultCorporateInviteDispatcher(nodeEnv, {
+      mailTransport: options.mailTransport,
+      frontendOrigin: options.frontendOrigin,
+    });
+
+  async function dispatchInvite(
+    payload: Parameters<CorporateInviteDispatcher>[0],
+    throwOnError: boolean,
+  ): Promise<void> {
+    try {
+      await inviteDispatcher(payload);
+    } catch (err) {
+      console.error("[corporate-mail]", {
+        event: "corporate_invite_dispatch_failed",
+        organizationId: payload.organizationId,
+        memberId: payload.memberId,
+        isResend: payload.isResend,
+        ...redactMailError(err),
+      });
+      if (throwOnError) throw createEmailDeliveryUnavailableError();
+    }
+  }
 
   async function inviteMember(
     ctx: CorporateContext,
     actorUserId: string,
     input: InviteCorporateMemberBody,
+    opts?: { locale?: SupportedEmailLocale },
   ): Promise<{
     member: CorporateMemberDto;
     summary: CorporateMemberSummaryDto;
@@ -164,11 +193,12 @@ export function createCorporateInvitesService(
           token: rawToken,
           expiresAt,
           isResend: false,
+          locale: opts?.locale,
         },
       };
     });
 
-    await inviteDispatcher(result.dispatch);
+    await dispatchInvite(result.dispatch, false);
     return { member: result.member, summary: result.summary };
   }
 
@@ -176,6 +206,7 @@ export function createCorporateInvitesService(
     ctx: CorporateContext,
     actorUserId: string,
     memberId: string,
+    opts?: { locale?: SupportedEmailLocale },
   ): Promise<{ member: CorporateMemberDto; expiresAt: string }> {
     const result = await prisma.$transaction(async (tx) => {
       const { organizationName } = await lockOrgAndVerifyAdmin(tx, ctx);
@@ -258,11 +289,12 @@ export function createCorporateInvitesService(
           token: rawToken,
           expiresAt,
           isResend: true,
+          locale: opts?.locale,
         },
       };
     });
 
-    await inviteDispatcher(result.dispatch);
+    await dispatchInvite(result.dispatch, true);
     return { member: result.member, expiresAt: result.expiresAt };
   }
 
