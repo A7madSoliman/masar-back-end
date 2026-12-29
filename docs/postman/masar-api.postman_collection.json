@@ -1,0 +1,1336 @@
+{
+  "info": {
+    "_postman_id": "a6f7c2b1-8b4d-4e92-9f41-10e8b3d6c401",
+    "name": "MASAR Backend API (v1.0)",
+    "description": "Complete REST API collection for the MASAR (مَسَار) private chauffeur and executive mobility backend.\n\n### Cookie Jar & Session Auth\n- Authentication uses an `HttpOnly` JWT cookie (`masar_session`, `SameSite=Lax`, `Path=/`, `Secure` in production).\n- Postman automatically stores and attaches cookies per host via its built-in Cookie Jar. Sign in via `02. Auth -> Login` (or `Signup`), and all authenticated requests to `{{baseUrl}}` will send `masar_session` automatically.\n- Signing out via `02. Auth -> Logout` increments `token_version` server-side and clears the cookie.\n\n### Environment Setup\n- Import `masar-local.postman_environment.json` for local development or `masar-production.postman_environment.json` for production.\n- For local development with seeded accounts (`pnpm db:seed`), set `seedPassword` in your active Postman environment to the value of `SEED_DEV_PASSWORD`.\n- OTP codes (`verify-email`, `forgot-password`) and corporate invitation tokens are logged to the backend console when `EMAIL_PROVIDER=console`, or delivered to Mailpit/SMTP when `EMAIL_PROVIDER=smtp`.\n\n### Auto-Captured Variables\n- `organizationId` is captured from `Login`, `Get Current User (Me)`, and `Corporate Overview`.\n- `holdId` (and `guestHoldToken` for guest holds) is captured from `Create Booking Hold`.\n- `idempotencyKey` is auto-generated in the pre-request script of `Execute Prepaid Payment`.\n- `bookingReference` and `receiptReference` are captured from `Execute Prepaid Payment`.\n- `memberId` is captured from `Invite Corporate Member`.\n- `inquiryReference` is captured from `Submit Public Inquiry` requests.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "organizationId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "holdId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "guestHoldToken",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "bookingReference",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "receiptReference",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "memberId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "inquiryReference",
+      "value": "",
+      "type": "string"
+    }
+  ],
+  "item": [
+    {
+      "name": "01. Health & Readiness",
+      "description": "Infrastructure liveness and database connectivity readiness probes. Mounted under the dedicated high-ceiling health rate limiter prior to baseline API rate limiting.",
+      "item": [
+        {
+          "name": "Health Check",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/health",
+              "host": ["{{baseUrl}}"],
+              "path": ["health"]
+            },
+            "description": "Returns HTTP 200 JSend success with database connectivity status, uptimeSeconds, and UTC timestamp; returns 503 DATABASE_UNAVAILABLE if PostgreSQL is unreachable."
+          },
+          "response": []
+        },
+        {
+          "name": "Readiness Probe",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/ready",
+              "host": ["{{baseUrl}}"],
+              "path": ["ready"]
+            },
+            "description": "Readiness probe equivalent to GET /health for orchestrators and load balancers (Render, Docker, Kubernetes). Returns 200 when PostgreSQL is reachable or 503 DATABASE_UNAVAILABLE."
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "02. Auth",
+      "description": "Single Identity authentication lifecycle: registration, email OTP verification, login, session inspection, password recovery, Google OAuth, and logout. Session cookies (`masar_session`) are managed automatically by Postman's Cookie Jar.",
+      "item": [
+        {
+          "name": "Sign Up",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code >= 200 && pm.response.code < 300) {",
+                  "  const body = pm.response.json();",
+                  "  const orgId = body && body.data && body.data.user && Array.isArray(body.data.user.memberships) && body.data.user.memberships[0] ? body.data.user.memberships[0].organizationId : null;",
+                  "  if (orgId) {",
+                  "    pm.collectionVariables.set('organizationId', orgId);",
+                  "    pm.environment.set('organizationId', orgId);",
+                  "  }",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Accept-Language",
+                "value": "en"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"fullName\": \"Nadia Mansour\",\n  \"email\": \"nadia.mansour@example.com\",\n  \"phone\": \"+201001234567\",\n  \"password\": \"MasarUser2026!\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/signup",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "auth", "signup"]
+            },
+            "description": "Registers a new Single Identity account, sets the HttpOnly `masar_session` cookie, and dispatches a 6-digit email verification OTP."
+          },
+          "response": []
+        },
+        {
+          "name": "Verify Email (OTP)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"code\": \"{{otpCode}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/verify-email",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "auth", "verify-email"]
+            },
+            "description": "Verifies the authenticated user's email using the 6-digit OTP stored in `{{otpCode}}`. Automatically activates any pending corporate invitations matching this email."
+          },
+          "response": []
+        },
+        {
+          "name": "Resend Email Verification OTP",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept-Language",
+                "value": "en"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/verify-email/resend",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "auth", "verify-email", "resend"]
+            },
+            "description": "Issues a fresh 6-digit email verification OTP for the authenticated unverified user (subject to resend cooldown and OTP rate limits)."
+          },
+          "response": []
+        },
+        {
+          "name": "Login",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code >= 200 && pm.response.code < 300) {",
+                  "  const body = pm.response.json();",
+                  "  const orgId = body && body.data && body.data.user && Array.isArray(body.data.user.memberships) && body.data.user.memberships[0] ? body.data.user.memberships[0].organizationId : null;",
+                  "  if (orgId) {",
+                  "    pm.collectionVariables.set('organizationId', orgId);",
+                  "    pm.environment.set('organizationId', orgId);",
+                  "  }",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{seedEmail}}\",\n  \"password\": \"{{seedPassword}}\",\n  \"rememberMe\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/login",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "auth", "login"]
+            },
+            "description": "Authenticates with email and password, sets the HttpOnly `masar_session` cookie in Postman's Cookie Jar, and auto-captures the first active corporate `organizationId` if present."
+          },
+          "response": []
+        },
+        {
+          "name": "Get Current User (Me)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code >= 200 && pm.response.code < 300) {",
+                  "  const body = pm.response.json();",
+                  "  const orgId = body && body.data && body.data.user && Array.isArray(body.data.user.memberships) && body.data.user.memberships[0] ? body.data.user.memberships[0].organizationId : null;",
+                  "  if (orgId) {",
+                  "    pm.collectionVariables.set('organizationId', orgId);",
+                  "    pm.environment.set('organizationId', orgId);",
+                  "  }",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/me",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "auth", "me"]
+            },
+            "description": "Returns the authenticated user's safe profile DTO and active corporate memberships summary."
+          },
+          "response": []
+        },
+        {
+          "name": "Forgot Password",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Accept-Language",
+                "value": "en"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{seedEmail}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/forgot-password",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "auth", "forgot-password"]
+            },
+            "description": "Requests a 6-digit password reset OTP. Always returns a generic 200 response to prevent account enumeration."
+          },
+          "response": []
+        },
+        {
+          "name": "Reset Password",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{seedEmail}}\",\n  \"code\": \"{{otpCode}}\",\n  \"newPassword\": \"NewMasarPass2026!\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/reset-password",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "auth", "reset-password"]
+            },
+            "description": "Verifies the password reset OTP, updates the password hash, increments `token_version` to revoke existing sessions, and clears the auth cookie."
+          },
+          "response": []
+        },
+        {
+          "name": "Google Sign-In",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"idToken\": \"replace-with-google-oauth-id-token\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/google",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "auth", "google"]
+            },
+            "description": "Verifies a Google OAuth 2.0 ID token against `GOOGLE_CLIENT_ID`, signs in or provisions the Single Identity account, and sets `masar_session`."
+          },
+          "response": []
+        },
+        {
+          "name": "Logout",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/logout",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "auth", "logout"]
+            },
+            "description": "Increments `token_version` for the authenticated user (if signed in) and clears the `masar_session` cookie."
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "03. Booking (3-Stage Checkout)",
+      "description": "Prepaid-only booking lifecycle: 1) Fleet Search & Quote, 2) Availability Revalidation, 3) Expiring Hold creation/inspection/release & Idempotent Prepaid Payment.",
+      "item": [
+        {
+          "name": "Search Vehicles & Quote",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"service\": \"pointToPoint\",\n  \"timing\": \"scheduled\",\n  \"pickupLocation\": \"Cairo International Airport\",\n  \"dropoffLocation\": \"Four Seasons Nile Plaza, Garden City\",\n  \"scheduledAt\": \"2027-06-15T10:00:00+02:00\",\n  \"passengers\": 2,\n  \"luggage\": 2\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/booking/search",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "booking", "search"]
+            },
+            "description": "Returns capacity-filtered vehicle classes and server-computed USD fares in integer cents. Scheduled bookings include specific vehicle models; onDemand bookings are class-only."
+          },
+          "response": []
+        },
+        {
+          "name": "Revalidate Selection",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"service\": \"pointToPoint\",\n  \"timing\": \"scheduled\",\n  \"pickupLocation\": \"Cairo International Airport\",\n  \"dropoffLocation\": \"Four Seasons Nile Plaza, Garden City\",\n  \"scheduledAt\": \"2027-06-15T10:00:00+02:00\",\n  \"passengers\": 2,\n  \"luggage\": 2,\n  \"vehicleClassId\": \"executive-sedan\",\n  \"vehicleModelId\": \"mercedes-e-class\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/booking/revalidate",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "booking", "revalidate"]
+            },
+            "description": "Read-only availability and fare revalidation before creating a hold. Detects price drift (`priceChanged`) and unavailable selections."
+          },
+          "response": []
+        },
+        {
+          "name": "Create Booking Hold",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code >= 200 && pm.response.code < 300) {",
+                  "  const body = pm.response.json();",
+                  "  if (body && body.data && body.data.hold && body.data.hold.id) {",
+                  "    pm.collectionVariables.set('holdId', body.data.hold.id);",
+                  "    pm.environment.set('holdId', body.data.hold.id);",
+                  "  }",
+                  "  if (body && body.data && body.data.guestHoldToken) {",
+                  "    pm.collectionVariables.set('guestHoldToken', body.data.guestHoldToken);",
+                  "    pm.environment.set('guestHoldToken', body.data.guestHoldToken);",
+                  "  }",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"service\": \"pointToPoint\",\n  \"timing\": \"scheduled\",\n  \"pickupLocation\": \"Cairo International Airport\",\n  \"dropoffLocation\": \"Four Seasons Nile Plaza, Garden City\",\n  \"scheduledAt\": \"2027-06-15T10:00:00+02:00\",\n  \"passengers\": 2,\n  \"luggage\": 2,\n  \"vehicleClassId\": \"executive-sedan\",\n  \"vehicleModelId\": \"mercedes-e-class\",\n  \"scope\": \"personal\",\n  \"contactName\": \"Tarek El-Masry\",\n  \"contactEmail\": \"tarek.elmasry@example.com\",\n  \"contactPhone\": \"+201005551234\",\n  \"passengerName\": \"Tarek El-Masry\",\n  \"isAirportPickup\": true,\n  \"flightNumber\": \"MS985\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/booking/holds",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "booking", "holds"]
+            },
+            "description": "Creates a 10-minute expiring `booking_hold` with server-computed fare snapshot. Auto-captures `holdId` (and `guestHoldToken` for guest checkout). For corporate bookings, set `scope` to `corporate` and include `organizationId`."
+          },
+          "response": []
+        },
+        {
+          "name": "Get Booking Hold",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Hold-Token",
+                "value": "{{guestHoldToken}}",
+                "disabled": true,
+                "description": "Enable for guest (unauthenticated) holds"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/booking/holds/{{holdId}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "booking", "holds", "{{holdId}}"]
+            },
+            "description": "Retrieves an active or expired hold by UUID. Authenticated owners are authorized via session cookie; guests pass `X-Hold-Token`."
+          },
+          "response": []
+        },
+        {
+          "name": "Release Booking Hold",
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "X-Hold-Token",
+                "value": "{{guestHoldToken}}",
+                "disabled": true,
+                "description": "Enable for guest (unauthenticated) holds"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/booking/holds/{{holdId}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "booking", "holds", "{{holdId}}"]
+            },
+            "description": "Explicitly releases an active booking hold, freeing fleet capacity immediately."
+          },
+          "response": []
+        },
+        {
+          "name": "Execute Prepaid Payment",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const uniqueKey = 'pay-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10);",
+                  "pm.variables.set('idempotencyKey', uniqueKey);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code >= 200 && pm.response.code < 300) {",
+                  "  const body = pm.response.json();",
+                  "  if (body && body.data && body.data.bookingReference) {",
+                  "    pm.collectionVariables.set('bookingReference', body.data.bookingReference);",
+                  "    pm.environment.set('bookingReference', body.data.bookingReference);",
+                  "  }",
+                  "  if (body && body.data && body.data.receipt && body.data.receipt.receiptReference) {",
+                  "    pm.collectionVariables.set('receiptReference', body.data.receipt.receiptReference);",
+                  "    pm.environment.set('receiptReference', body.data.receipt.receiptReference);",
+                  "  }",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{idempotencyKey}}",
+                "description": "Auto-generated unique key per request by pre-request script"
+              },
+              {
+                "key": "X-Hold-Token",
+                "value": "{{guestHoldToken}}",
+                "disabled": true,
+                "description": "Enable for guest (unauthenticated) holds"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"holdId\": \"{{holdId}}\",\n  \"paymentMethod\": {\n    \"type\": \"card\",\n    \"brand\": \"visa\",\n    \"last4\": \"4242\"\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/booking/payments",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "booking", "payments"]
+            },
+            "description": "Atomically captures prepaid payment, consumes the hold, and creates the confirmed trip (`MSR-YYYYMMDD-NNNN`) and individual receipt (`RCP-YYYYMM-NNNN`). Also mounted at alias `POST /api/v1/booking/checkout`. In non-production environments you may optionally include `\"simulateOutcome\": \"success\" | \"failure\" | \"cancellation\"`."
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "04. Personal Account",
+      "description": "Authenticated, strictly `userId`-scoped personal account endpoints for bookings, individual prepaid receipts, profile updates, and password changes.",
+      "item": [
+        {
+          "name": "Get Account Overview",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/account/overview",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "account", "overview"]
+            },
+            "description": "Returns personal account KPIs, next upcoming trip, and recent bookings for the signed-in user."
+          },
+          "response": []
+        },
+        {
+          "name": "List Personal Bookings",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/account/bookings?page=1&limit=10&status=all&sort=bookedAt_desc",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "account", "bookings"],
+              "query": [
+                {
+                  "key": "page",
+                  "value": "1"
+                },
+                {
+                  "key": "limit",
+                  "value": "10"
+                },
+                {
+                  "key": "status",
+                  "value": "all"
+                },
+                {
+                  "key": "sort",
+                  "value": "bookedAt_desc"
+                },
+                {
+                  "key": "search",
+                  "value": "",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "Paginated personal bookings list (max limit 50) supporting lifecycle status filtering, search, and sorting."
+          },
+          "response": []
+        },
+        {
+          "name": "Get Personal Booking Detail",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/account/bookings/{{bookingReference}}",
+              "host": ["{{baseUrl}}"],
+              "path": [
+                "api",
+                "v1",
+                "account",
+                "bookings",
+                "{{bookingReference}}"
+              ]
+            },
+            "description": "Returns detailed trip information and frozen prepaid receipt snapshot for a booking owned by the signed-in user."
+          },
+          "response": []
+        },
+        {
+          "name": "List Individual Receipts",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/account/receipts?page=1&limit=10",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "account", "receipts"],
+              "query": [
+                {
+                  "key": "page",
+                  "value": "1"
+                },
+                {
+                  "key": "limit",
+                  "value": "10"
+                },
+                {
+                  "key": "search",
+                  "value": "",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "Paginated list of individual prepaid receipts (`RCP-YYYYMM-NNNN`) for the signed-in user."
+          },
+          "response": []
+        },
+        {
+          "name": "Get Individual Receipt Detail",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/account/receipts/{{receiptReference}}",
+              "host": ["{{baseUrl}}"],
+              "path": [
+                "api",
+                "v1",
+                "account",
+                "receipts",
+                "{{receiptReference}}"
+              ]
+            },
+            "description": "Retrieves a single prepaid receipt by `RCP-YYYYMM-NNNN` reference or UUID."
+          },
+          "response": []
+        },
+        {
+          "name": "Get Profile",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/account/profile",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "account", "profile"]
+            },
+            "description": "Returns the signed-in user's profile fields and read-only verified email state."
+          },
+          "response": []
+        },
+        {
+          "name": "Update Profile",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"fullName\": \"Layla Mansour\",\n  \"phone\": \"+201001112201\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/account/profile",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "account", "profile"]
+            },
+            "description": "Updates whitelisted editable profile fields (`fullName` and/or `phone`). Verified email remains read-only."
+          },
+          "response": []
+        },
+        {
+          "name": "Change Password",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"currentPassword\": \"{{seedPassword}}\",\n  \"newPassword\": \"UpdatedMasar2026!\",\n  \"confirmPassword\": \"UpdatedMasar2026!\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/account/change-password",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "account", "change-password"]
+            },
+            "description": "Verifies current password, updates password hash, increments `token_version` to revoke other active sessions, and re-issues a fresh `masar_session` cookie."
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "05. Corporate Portal",
+      "description": "Tenant-scoped corporate workspace APIs. Single-org users resolve context automatically; multi-org users specify `X-Organization-Id: {{organizationId}}`. Statements and member governance require the `admin` role.",
+      "item": [
+        {
+          "name": "Get Corporate Overview",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code >= 200 && pm.response.code < 300) {",
+                  "  const body = pm.response.json();",
+                  "  if (body && body.data && body.data.organization && body.data.organization.id) {",
+                  "    pm.collectionVariables.set('organizationId', body.data.organization.id);",
+                  "    pm.environment.set('organizationId', body.data.organization.id);",
+                  "  }",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Organization-Id",
+                "value": "{{organizationId}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/corporate/overview",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "corporate", "overview"],
+              "query": [
+                {
+                  "key": "month",
+                  "value": "2026-12",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "Role-scoped corporate dashboard overview. Admins see organization-wide totals and monthly paid spend; employees see only their own requested trips."
+          },
+          "response": []
+        },
+        {
+          "name": "List Corporate Trips",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Organization-Id",
+                "value": "{{organizationId}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/corporate/trips?page=1&limit=20&month=all&status=all&sort=bookedAt_desc",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "corporate", "trips"],
+              "query": [
+                {
+                  "key": "page",
+                  "value": "1"
+                },
+                {
+                  "key": "limit",
+                  "value": "20"
+                },
+                {
+                  "key": "month",
+                  "value": "all"
+                },
+                {
+                  "key": "status",
+                  "value": "all"
+                },
+                {
+                  "key": "sort",
+                  "value": "bookedAt_desc"
+                },
+                {
+                  "key": "search",
+                  "value": "",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "Paginated, role-scoped corporate trips list filtered by UTC booking month (`all` or `YYYY-MM`), lifecycle status, and search."
+          },
+          "response": []
+        },
+        {
+          "name": "Get Corporate Trip Detail",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Organization-Id",
+                "value": "{{organizationId}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/corporate/trips/{{bookingReference}}",
+              "host": ["{{baseUrl}}"],
+              "path": [
+                "api",
+                "v1",
+                "corporate",
+                "trips",
+                "{{bookingReference}}"
+              ]
+            },
+            "description": "Returns detail for a corporate trip by `MSR-YYYYMMDD-NNNN` reference or UUID (tenant- and role-scoped)."
+          },
+          "response": []
+        },
+        {
+          "name": "List Monthly Statements (Admin)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Organization-Id",
+                "value": "{{organizationId}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/corporate/statements?page=1&limit=20&period=all",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "corporate", "statements"],
+              "query": [
+                {
+                  "key": "page",
+                  "value": "1"
+                },
+                {
+                  "key": "limit",
+                  "value": "20"
+                },
+                {
+                  "key": "period",
+                  "value": "all"
+                },
+                {
+                  "key": "search",
+                  "value": "",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "Admin-only list of monthly expense statements (`STM-YYYY-MM`) derived purely from prepaid corporate trips grouped by UTC `booked_at` month."
+          },
+          "response": []
+        },
+        {
+          "name": "Get Statement Detail (Admin)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Organization-Id",
+                "value": "{{organizationId}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/corporate/statements/{{statementId}}",
+              "host": ["{{baseUrl}}"],
+              "path": [
+                "api",
+                "v1",
+                "corporate",
+                "statements",
+                "{{statementId}}"
+              ]
+            },
+            "description": "Admin-only itemized monthly expense statement (`STM-YYYY-MM`) reconciling 1:1 with corporate trips and prepaid receipts."
+          },
+          "response": []
+        },
+        {
+          "name": "List Corporate Members (Admin)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Organization-Id",
+                "value": "{{organizationId}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/corporate/members?page=1&limit=20&status=all",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "corporate", "members"],
+              "query": [
+                {
+                  "key": "page",
+                  "value": "1"
+                },
+                {
+                  "key": "limit",
+                  "value": "20"
+                },
+                {
+                  "key": "status",
+                  "value": "all"
+                },
+                {
+                  "key": "search",
+                  "value": "",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "Admin-only paginated roster of active, pending, and disabled corporate members with KPIs and reconciled trip counts."
+          },
+          "response": []
+        },
+        {
+          "name": "Invite Corporate Member (Admin)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code >= 200 && pm.response.code < 300) {",
+                  "  const body = pm.response.json();",
+                  "  if (body && body.data && body.data.member && body.data.member.id) {",
+                  "    pm.collectionVariables.set('memberId', body.data.member.id);",
+                  "    pm.environment.set('memberId', body.data.member.id);",
+                  "  }",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Organization-Id",
+                "value": "{{organizationId}}"
+              },
+              {
+                "key": "Accept-Language",
+                "value": "en"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"youssef.samir@nukhba.example\",\n  \"role\": \"employee\",\n  \"fullName\": \"Youssef Samir\",\n  \"locale\": \"en\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/corporate/members/invite",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "corporate", "members", "invite"]
+            },
+            "description": "Admin-only invitation creation. Rejects duplicate emails across all member statuses, stores a hashed invitation token, dispatches localized invite email, and auto-captures `memberId`."
+          },
+          "response": []
+        },
+        {
+          "name": "Resend Member Invitation (Admin)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Organization-Id",
+                "value": "{{organizationId}}"
+              },
+              {
+                "key": "Accept-Language",
+                "value": "en"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/corporate/members/{{memberId}}/resend-invite",
+              "host": ["{{baseUrl}}"],
+              "path": [
+                "api",
+                "v1",
+                "corporate",
+                "members",
+                "{{memberId}}",
+                "resend-invite"
+              ]
+            },
+            "description": "Rotates and re-sends an invitation token for a pending member (subject to resend cooldown)."
+          },
+          "response": []
+        },
+        {
+          "name": "Cancel Member Invitation (Admin)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Organization-Id",
+                "value": "{{organizationId}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/corporate/members/{{memberId}}/cancel-invite",
+              "host": ["{{baseUrl}}"],
+              "path": [
+                "api",
+                "v1",
+                "corporate",
+                "members",
+                "{{memberId}}",
+                "cancel-invite"
+              ]
+            },
+            "description": "Cancels a pending corporate invitation and invalidates its active invitation tokens."
+          },
+          "response": []
+        },
+        {
+          "name": "Change Member Role (Admin)",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Organization-Id",
+                "value": "{{organizationId}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"role\": \"admin\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/corporate/members/{{memberId}}/role",
+              "host": ["{{baseUrl}}"],
+              "path": [
+                "api",
+                "v1",
+                "corporate",
+                "members",
+                "{{memberId}}",
+                "role"
+              ]
+            },
+            "description": "Updates a member's role (`admin` or `employee`). Enforces Last Active Admin protection (returns 409 Conflict if demoting the sole active admin)."
+          },
+          "response": []
+        },
+        {
+          "name": "Disable Member (Admin)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Organization-Id",
+                "value": "{{organizationId}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/corporate/members/{{memberId}}/disable",
+              "host": ["{{baseUrl}}"],
+              "path": [
+                "api",
+                "v1",
+                "corporate",
+                "members",
+                "{{memberId}}",
+                "disable"
+              ]
+            },
+            "description": "Disables an active corporate member. Enforces Last Active Admin protection (returns 409 Conflict if disabling the sole active admin)."
+          },
+          "response": []
+        },
+        {
+          "name": "Reactivate Member (Admin)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Organization-Id",
+                "value": "{{organizationId}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/corporate/members/{{memberId}}/reactivate",
+              "host": ["{{baseUrl}}"],
+              "path": [
+                "api",
+                "v1",
+                "corporate",
+                "members",
+                "{{memberId}}",
+                "reactivate"
+              ]
+            },
+            "description": "Reactivates a previously disabled corporate member."
+          },
+          "response": []
+        },
+        {
+          "name": "Accept Corporate Invitation",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"token\": \"{{inviteToken}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/corporate/invitations/accept",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "corporate", "invitations", "accept"]
+            },
+            "description": "Accepts a pending corporate invitation for the authenticated verified user whose email matches the invited address."
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "06. Public Inquiries",
+      "description": "Public contact and corporate onboarding inquiries (`POST /api/v1/inquiries`) with strict Zod validation, E.164 phone normalization, atomic `INQ-YYYYMMDD-NNNN` references, and dual IP + per-email rate limiting.",
+      "item": [
+        {
+          "name": "Submit General Inquiry (Arabic)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code >= 200 && pm.response.code < 300) {",
+                  "  const body = pm.response.json();",
+                  "  if (body && body.data && body.data.inquiry && body.data.inquiry.reference) {",
+                  "    pm.collectionVariables.set('inquiryReference', body.data.inquiry.reference);",
+                  "    pm.environment.set('inquiryReference', body.data.inquiry.reference);",
+                  "  }",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Accept-Language",
+                "value": "ar"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"topic\": \"general\",\n  \"fullName\": \"أحمد سليمان\",\n  \"email\": \"ahmad.concierge@example.com\",\n  \"countryCode\": \"+20\",\n  \"phone\": \"+201009998877\",\n  \"message\": \"أرغب في الاستفسار عن خدمة الاستقبال من مطار القاهرة الدولي لرحلة قادمة الأسبوع المقبل.\",\n  \"locale\": \"ar\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/inquiries",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "inquiries"]
+            },
+            "description": "Submits a general concierge inquiry in Arabic (`ar`), persists it with an atomic `INQ-YYYYMMDD-NNNN` reference, and dispatches ops + static confirmation emails."
+          },
+          "response": []
+        },
+        {
+          "name": "Submit Corporate Inquiry (English)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code >= 200 && pm.response.code < 300) {",
+                  "  const body = pm.response.json();",
+                  "  if (body && body.data && body.data.inquiry && body.data.inquiry.reference) {",
+                  "    pm.collectionVariables.set('inquiryReference', body.data.inquiry.reference);",
+                  "    pm.environment.set('inquiryReference', body.data.inquiry.reference);",
+                  "  }",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Accept-Language",
+                "value": "en"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"topic\": \"corporate\",\n  \"fullName\": \"Claire Beaumont\",\n  \"email\": \"claire.beaumont@enterprise.example\",\n  \"countryCode\": \"+33\",\n  \"phone\": \"+33612345678\",\n  \"message\": \"We would like to onboard our regional leadership team of 18 executives for prepaid chauffeur transfers in Cairo and Paris.\",\n  \"locale\": \"en\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/inquiries",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "inquiries"]
+            },
+            "description": "Submits a corporate onboarding inquiry in English (`en`), routing operations notifications to `INQUIRY_CORPORATE_EMAIL` (with fallback to `INQUIRY_NOTIFY_EMAIL`)."
+          },
+          "response": []
+        }
+      ]
+    }
+  ]
+}
