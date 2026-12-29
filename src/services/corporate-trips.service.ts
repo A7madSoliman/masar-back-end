@@ -8,7 +8,7 @@ import type {
   CorporateOverviewQuery,
   ListCorporateTripsQuery,
 } from "../validators/corporate.validator.js";
-import type { PaginationMetaDto } from "./account.service.js";
+import type { PaginationMetaDto } from "../utils/pagination.js";
 import {
   buildPaginationMeta,
   CORPORATE_TRIP_DETAIL_SELECT,

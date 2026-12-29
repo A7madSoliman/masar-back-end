@@ -3,7 +3,7 @@ import type { TripPaymentStatus } from "../generated/prisma/enums.js";
 import type { CorporateContext } from "../types/express.js";
 import { AppError } from "../utils/app-error.js";
 import type { ListCorporateStatementsQuery } from "../validators/corporate.validator.js";
-import type { PaginationMetaDto } from "./account.service.js";
+import type { PaginationMetaDto } from "../utils/pagination.js";
 import {
   buildPaginationMeta,
   CORPORATE_TRIP_SELECT,
