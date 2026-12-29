@@ -1,20 +1,13 @@
 import { prisma } from "../../config/prisma.js";
 import type { Prisma } from "../../generated/prisma/client.js";
-import type { CorporateRole } from "../../generated/prisma/enums.js";
+import type { ActiveOrganizationMembershipDto } from "../../types/membership.js";
 import { AppError } from "../../utils/app-error.js";
+
+export type { ActiveOrganizationMembershipDto } from "../../types/membership.js";
 
 export const OTP_TTL_MS = 15 * 60 * 1000;
 export const OTP_MAX_ATTEMPTS = 5;
 export const DEFAULT_OTP_RESEND_COOLDOWN_MS = 60 * 1000;
-
-export interface ActiveOrganizationMembershipDto {
-  memberId: string;
-  organizationId: string;
-  organizationName: string;
-  role: CorporateRole;
-  status: "active";
-  joinedAt: string | null;
-}
 
 export interface SafeUserDto {
   id: string;

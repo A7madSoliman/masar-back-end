@@ -1,6 +1,7 @@
 import type { Env } from "../../config/env.js";
 import { prisma } from "../../config/prisma.js";
 import type { Prisma } from "../../generated/prisma/client.js";
+import type { ActiveOrganizationMembershipDto } from "../../types/membership.js";
 import { AppError } from "../../utils/app-error.js";
 import { hashPassword, verifyPassword } from "../../utils/crypto.js";
 import { signAuthToken } from "../../utils/jwt.js";
@@ -8,7 +9,6 @@ import type {
   ChangePasswordBody,
   UpdateProfileBody,
 } from "../../validators/account.validator.js";
-import type { ActiveOrganizationMembershipDto } from "../auth.service.js";
 
 export interface AccountSignInMethodDto {
   id: "email-password" | "google";
