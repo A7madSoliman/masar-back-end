@@ -7,15 +7,12 @@ import { env } from "./config/env.js";
 import type { TrustProxySetting } from "./config/env.js";
 import { createErrorMiddleware } from "./middlewares/error.middleware.js";
 import { notFoundMiddleware } from "./middlewares/not-found.middleware.js";
-import {
-  createBaselineRateLimiter,
-  createHealthRateLimiter,
-} from "./middlewares/rate-limit.middleware.js";
+import { createBaselineRateLimiter } from "./middlewares/rate-limit.middleware.js";
 import { createAccountRouter } from "./routes/account.routes.js";
 import { createAuthRouter } from "./routes/auth.routes.js";
 import { createBookingRouter } from "./routes/booking.routes.js";
 import { createCorporateRouter } from "./routes/corporate.routes.js";
-import { healthRouter } from "./routes/health.routes.js";
+import { createHealthRouter } from "./routes/health.routes.js";
 import { createInquiryRouter } from "./routes/inquiry.routes.js";
 import type { GoogleIdTokenVerifier } from "./services/auth.service.js";
 import { createDefaultMailTransport } from "./services/mail/mail-transport.js";
@@ -119,15 +116,14 @@ export function createApp(options: CreateAppOptions = {}): Express {
   app.use(cookieParser());
   app.use(express.json({ limit: "100kb" }));
 
-  // Mount /health with its own high-ceiling limiter before baseline limiting
+  // Mount /health and /ready with their own high-ceiling limiter before baseline limiting
   // so infrastructure probes never contend with general API traffic.
   app.use(
-    "/health",
-    createHealthRateLimiter(shouldEnableRateLimit, {
+    createHealthRouter({
+      enableRateLimit: shouldEnableRateLimit,
       windowMs: options.rateLimit?.windowMs,
-      limit: options.rateLimit?.healthLimit,
+      healthLimit: options.rateLimit?.healthLimit,
     }),
-    healthRouter,
   );
 
   app.use(
