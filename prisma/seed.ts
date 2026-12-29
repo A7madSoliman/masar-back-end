@@ -9,6 +9,7 @@ import {
   parseReceiptReferenceSequence,
   parseTripReferenceSequence,
 } from "../src/utils/references.js";
+import { seedCatalog } from "./seed-catalog.js";
 import type {
   BookingService,
   BookingTiming,
@@ -118,126 +119,8 @@ interface SeedTripInput {
 async function main(prisma: PrismaClient, devPassword: string): Promise<void> {
   const passwordHash = await bcrypt.hash(devPassword, 10);
 
-  // 1. Vehicle classes
-  const classData = [
-    {
-      slug: "executive-sedan",
-      nameEn: "Executive Sedan",
-      nameAr: "سيدان تنفيذية",
-      nameFr: "Berline exécutive",
-      maxPassengers: 3,
-      maxLuggage: 2,
-      baseFareCents: 8500,
-      hourlyRateCents: 4500,
-      currency: "USD",
-      isActive: true,
-      sortOrder: 1,
-    },
-    {
-      slug: "luxury-sedan",
-      nameEn: "Luxury Sedan",
-      nameAr: "سيدان فاخرة",
-      nameFr: "Berline de luxe",
-      maxPassengers: 3,
-      maxLuggage: 3,
-      baseFareCents: 14500,
-      hourlyRateCents: 7500,
-      currency: "USD",
-      isActive: true,
-      sortOrder: 2,
-    },
-    {
-      slug: "executive-suv",
-      nameEn: "Executive SUV",
-      nameAr: "دفع رباعي تنفيذية",
-      nameFr: "SUV exécutif",
-      maxPassengers: 6,
-      maxLuggage: 5,
-      baseFareCents: 16500,
-      hourlyRateCents: 8500,
-      currency: "USD",
-      isActive: true,
-      sortOrder: 3,
-    },
-  ];
-
-  const classIdBySlug = new Map<string, string>();
-  for (const item of classData) {
-    const record = await prisma.vehicleClass.upsert({
-      where: { slug: item.slug },
-      update: item,
-      create: item,
-    });
-    classIdBySlug.set(record.slug, record.id);
-  }
-
-  // 2. Vehicle models (scheduled-only eligibility)
-  const modelData = [
-    {
-      classSlug: "executive-sedan",
-      slug: "mercedes-e-class",
-      displayName: "Mercedes-Benz E-Class",
-      priceDeltaCents: 1500,
-    },
-    {
-      classSlug: "executive-sedan",
-      slug: "bmw-5-series",
-      displayName: "BMW 5 Series",
-      priceDeltaCents: 1000,
-    },
-    {
-      classSlug: "luxury-sedan",
-      slug: "mercedes-s-class",
-      displayName: "Mercedes-Benz S-Class",
-      priceDeltaCents: 2500,
-    },
-    {
-      classSlug: "luxury-sedan",
-      slug: "bmw-7-series",
-      displayName: "BMW 7 Series",
-      priceDeltaCents: 2000,
-    },
-    {
-      classSlug: "executive-suv",
-      slug: "mercedes-v-class",
-      displayName: "Mercedes-Benz V-Class",
-      priceDeltaCents: 2000,
-    },
-    {
-      classSlug: "executive-suv",
-      slug: "cadillac-escalade",
-      displayName: "Cadillac Escalade",
-      priceDeltaCents: 3000,
-    },
-  ];
-
-  const modelIdByClassAndName = new Map<string, string>();
-  for (const model of modelData) {
-    const vehicleClassId = classIdBySlug.get(model.classSlug);
-    if (!vehicleClassId) {
-      throw new Error(`Missing vehicle class for slug ${model.classSlug}`);
-    }
-    const record = await prisma.vehicleModel.upsert({
-      where: { slug: model.slug },
-      update: {
-        vehicleClassId,
-        displayName: model.displayName,
-        priceDeltaCents: model.priceDeltaCents,
-        isAvailable: true,
-      },
-      create: {
-        vehicleClassId,
-        slug: model.slug,
-        displayName: model.displayName,
-        priceDeltaCents: model.priceDeltaCents,
-        isAvailable: true,
-      },
-    });
-    modelIdByClassAndName.set(
-      `${model.classSlug}::${model.displayName}`,
-      record.id,
-    );
-  }
+  // 1 & 2. Canonical fleet catalog (vehicle classes & scheduled-only vehicle models)
+  const { classIdBySlug, modelIdByClassAndName } = await seedCatalog(prisma);
 
   // 3. Corporate organization (Nukhba Executive Group)
   const org = await prisma.organization.upsert({
