@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { fullNameSchema, phoneSchema } from "./auth.validator.js";
 
 export const BOOKING_SERVICES = ["pointToPoint", "hourly"] as const;
 export const BOOKING_TIMINGS = ["scheduled", "onDemand"] as const;
@@ -186,11 +187,7 @@ export const createBookingHoldBodySchema = z
       .uuid("organizationId must be a valid UUID")
       .nullable()
       .optional(),
-    contactName: z
-      .string()
-      .trim()
-      .min(2, "Contact name is required")
-      .max(120, "Contact name is too long"),
+    contactName: fullNameSchema,
     contactEmail: z
       .string()
       .trim()
@@ -200,25 +197,9 @@ export const createBookingHoldBodySchema = z
           .email("Please provide a valid contact email")
           .max(254, "Contact email is too long"),
       ),
-    contactPhone: z
-      .string()
-      .trim()
-      .min(6, "Contact phone is required")
-      .max(32, "Contact phone is too long"),
-    passengerName: z
-      .string()
-      .trim()
-      .min(2, "Passenger name must be at least 2 characters")
-      .max(120, "Passenger name is too long")
-      .nullable()
-      .optional(),
-    passengerPhone: z
-      .string()
-      .trim()
-      .min(6, "Passenger phone must be at least 6 characters")
-      .max(32, "Passenger phone is too long")
-      .nullable()
-      .optional(),
+    contactPhone: phoneSchema,
+    passengerName: fullNameSchema.nullable().optional(),
+    passengerPhone: phoneSchema.nullable().optional(),
     isAirportPickup: z.boolean().default(false),
     flightNumber: z
       .string()

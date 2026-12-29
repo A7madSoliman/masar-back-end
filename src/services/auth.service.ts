@@ -8,6 +8,7 @@ import {
 import type { GoogleIdTokenVerifier } from "./auth/auth-google.service.js";
 import { createAuthOtpRecoveryActions } from "./auth/auth-otp-recovery.service.js";
 import { DEFAULT_OTP_RESEND_COOLDOWN_MS } from "./auth/auth-shared.js";
+import type { MailTransport } from "./mail/mail-transport.js";
 import { createDefaultOtpDispatcher } from "./notification.service.js";
 import type { OtpDispatcher } from "./notification.service.js";
 
@@ -33,6 +34,7 @@ export interface AuthServiceOptions {
   jwtExpiresIn?: string;
   otpPepper?: string;
   otpDispatcher?: OtpDispatcher;
+  mailTransport?: MailTransport;
   otpResendCooldownMs?: number;
   googleClientId?: string;
   verifyGoogleIdToken?: GoogleIdTokenVerifier;
@@ -44,7 +46,8 @@ export function createAuthService(options: AuthServiceOptions = {}) {
   const jwtExpiresIn = options.jwtExpiresIn ?? env.JWT_EXPIRES_IN;
   const otpPepper = options.otpPepper ?? env.OTP_PEPPER;
   const otpDispatcher =
-    options.otpDispatcher ?? createDefaultOtpDispatcher(nodeEnv);
+    options.otpDispatcher ??
+    createDefaultOtpDispatcher(nodeEnv, options.mailTransport);
   const otpResendCooldownMs =
     options.otpResendCooldownMs ?? DEFAULT_OTP_RESEND_COOLDOWN_MS;
   const googleClientId = options.googleClientId ?? env.GOOGLE_CLIENT_ID;

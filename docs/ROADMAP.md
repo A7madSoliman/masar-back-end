@@ -116,14 +116,16 @@ Delivery is organized into seven focused milestones (`BE-001` through `BE-007`).
 
 ---
 
-## BE-007 — Public Inquiries, Operational Hardening & Launch Verification
+## BE-007 — Public Inquiries, SMTP Transactional Email, Operational Hardening & Launch Verification
 
 **Backend Deliverables:**
 
-- Implement `POST /api/v1/inquiries` (`topic`: `general` | `corporate`, strict Zod validation matching frontend fields, locale tracking `ar`/`en`/`fr`, stricter rate limit).
-- Audit all endpoints for Mass Assignment, IDOR, response/log redaction, cookie flags, CORS origins, pagination caps, and error handling (`err.stack` suppressed in production).
-- Publish concise OpenAPI/REST contract summary matching live routes and JSend envelopes.
-- Verify full regression suite (`format:check`, `lint`, `typecheck`, `test`, `build`) and production Docker/deployment checklist.
+- Implement `POST /api/v1/inquiries` (`topic`: `general` | `corporate`, strict `.strict()` Zod validation matching frontend fields, canonical E.164 phone normalization, atomic `INQ-YYYYMMDD-NNNN` reference via `reference_counters`, optional authenticated `userId` linkage, `ar`/`en`/`fr` locale tracking, dual IP + per-email rate limiting).
+- Add lazy Nodemailer SMTP transport (`EMAIL_PROVIDER=console|smtp`, `SMTP_*` env validation, bounded timeouts, graceful shutdown close hook) with safe non-network fallback for local dev/CI and zero boot-time `verify()`.
+- Wire localized RTL-safe HTML + plain-text templates (with CRLF header sanitization and HTML escaping) into Auth OTP verification, Password Reset OTP, Corporate Invite / Resend (`${FRONTEND_ORIGIN}/${locale}/dashboard/accept-invite?token=...`), and Contact Inquiry Ops notification + static confirmation auto-reply (zero raw message reflection, independently failure-isolated).
+- Align frontend validator parity (`strongPasswordSchema` → `"Password is too long"`, 8–15 digit `phoneSchema` on booking holds, shared `fullNameSchema` `3–80` chars).
+- Publish concise REST contract & SMTP runbook in [API.md](API.md) and update [SCHEMA.md](SCHEMA.md).
+- Verify full regression suite (`format:check`, `lint`, `typecheck`, `test`, `build`), migrations, seed checks, and `CONSTITUTION.md §9` module-size/DAG gates.
 
 **Incremental Frontend Integration:**
 

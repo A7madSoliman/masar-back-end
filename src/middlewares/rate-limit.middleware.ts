@@ -276,3 +276,33 @@ export function createCorporateInviteAcceptAccountRateLimiter(
       "Too many invitation acceptance attempts. Please try again later.",
   });
 }
+
+export function createInquiryRateLimiter(
+  enabled: boolean,
+  overrides: RateLimiterOverrides = {},
+): RequestHandler {
+  return createRateLimiter({
+    enabled,
+    windowMs: overrides.windowMs ?? DEFAULT_WINDOW_MS,
+    limit: overrides.limit ?? 5,
+    message:
+      overrides.message ??
+      "Too many inquiry submissions. Please try again later.",
+  });
+}
+
+export function createInquiryEmailRateLimiter(
+  enabled: boolean,
+  overrides: RateLimiterOverrides = {},
+): RequestHandler {
+  return createAccountRateLimiter({
+    enabled,
+    scope: "inquiries",
+    keySource: "bodyEmail",
+    windowMs: overrides.windowMs ?? DEFAULT_WINDOW_MS,
+    limit: overrides.limit ?? 3,
+    message:
+      overrides.message ??
+      "Too many inquiry submissions for this email. Please try again later.",
+  });
+}

@@ -10,6 +10,7 @@ import type { CorporateStatementsService } from "../services/corporate-statement
 import type { CorporateTripsService } from "../services/corporate-trips.service.js";
 import type { AuthenticatedUser, CorporateContext } from "../types/express.js";
 import { AppError } from "../utils/app-error.js";
+import { resolveRequestLocale } from "../utils/email-sanitize.js";
 import { jsendSuccess } from "../utils/jsend.js";
 import type {
   AcceptCorporateInviteBody,
@@ -105,7 +106,13 @@ export function createCorporateController(options: CorporateControllerOptions) {
     const user = getAuthenticatedUser(req);
     const ctx = getCorporateContext(req);
     const body = getValidatedBody<InviteCorporateMemberBody>(req);
-    const result = await invitesService.inviteMember(ctx, user.id, body);
+    const locale = resolveRequestLocale(
+      req.header("Accept-Language"),
+      body.locale,
+    );
+    const result = await invitesService.inviteMember(ctx, user.id, body, {
+      locale,
+    });
     res.status(201).json(jsendSuccess(result));
   };
 
@@ -113,10 +120,12 @@ export function createCorporateController(options: CorporateControllerOptions) {
     const user = getAuthenticatedUser(req);
     const ctx = getCorporateContext(req);
     const params = getValidatedParams<CorporateMemberParams>(req);
+    const locale = resolveRequestLocale(req.header("Accept-Language"));
     const result = await invitesService.resendInvite(
       ctx,
       user.id,
       params.memberId,
+      { locale },
     );
     res.status(200).json(jsendSuccess(result));
   };

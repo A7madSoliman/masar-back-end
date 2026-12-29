@@ -4,6 +4,7 @@ import { getValidatedBody } from "../middlewares/validate.middleware.js";
 import type { AuthService } from "../services/auth.service.js";
 import { AppError } from "../utils/app-error.js";
 import { clearAuthCookie, setAuthCookie } from "../utils/cookies.js";
+import { resolveRequestLocale } from "../utils/email-sanitize.js";
 import { jsendSuccess } from "../utils/jsend.js";
 import type {
   ForgotPasswordBody,
@@ -40,7 +41,8 @@ export function createAuthController(options: AuthControllerOptions) {
 
   const signup: RequestHandler = async (req, res) => {
     const body = getValidatedBody<SignupBody>(req);
-    const result = await authService.signup(body);
+    const locale = resolveRequestLocale(req.header("Accept-Language"));
+    const result = await authService.signup(body, { locale });
     setAuthCookie(res, result.token, {
       isProduction,
       cookieName,
@@ -77,7 +79,10 @@ export function createAuthController(options: AuthControllerOptions) {
 
   const resendEmailVerification: RequestHandler = async (req, res) => {
     const userId = getAuthenticatedUserId(req);
-    const result = await authService.resendEmailVerification(userId);
+    const locale = resolveRequestLocale(req.header("Accept-Language"));
+    const result = await authService.resendEmailVerification(userId, {
+      locale,
+    });
     res.status(200).json(jsendSuccess(result));
   };
 
@@ -90,7 +95,8 @@ export function createAuthController(options: AuthControllerOptions) {
 
   const forgotPassword: RequestHandler = async (req, res) => {
     const body = getValidatedBody<ForgotPasswordBody>(req);
-    const result = await authService.forgotPassword(body.email);
+    const locale = resolveRequestLocale(req.header("Accept-Language"));
+    const result = await authService.forgotPassword(body.email, { locale });
     res.status(200).json(jsendSuccess(result));
   };
 

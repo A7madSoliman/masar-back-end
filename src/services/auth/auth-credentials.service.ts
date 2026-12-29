@@ -8,7 +8,9 @@ import {
   verifyPassword,
 } from "../../utils/crypto.js";
 import { signAuthToken } from "../../utils/jwt.js";
+import type { SupportedEmailLocale } from "../../utils/email-sanitize.js";
 import type { LoginBody, SignupBody } from "../../validators/auth.validator.js";
+import { redactMailError } from "../mail/mail-transport.js";
 import type { OtpDispatcher } from "../notification.service.js";
 import {
   createInvalidCredentialsError,
@@ -32,7 +34,10 @@ export function createAuthCredentialsActions(
   const { nodeEnv, jwtSecret, jwtExpiresIn, otpPepper, otpDispatcher } =
     options;
 
-  async function signup(input: SignupBody): Promise<AuthSessionResult> {
+  async function signup(
+    input: SignupBody,
+    options?: { locale?: SupportedEmailLocale },
+  ): Promise<AuthSessionResult> {
     // Documented product UX tradeoff: returning 409 EMAIL_ALREADY_EXISTS is retained
     // for FE-INT-01 signup guidance and mitigated by IP + per-email rate limiting.
     const existing = await prisma.user.findUnique({
@@ -98,12 +103,22 @@ export function createAuthCredentialsActions(
       throw err;
     }
 
-    await otpDispatcher({
-      email: createdUser.email,
-      purpose: "email_verification",
-      code: otpCode,
-      expiresAt,
-    });
+    try {
+      await otpDispatcher({
+        email: createdUser.email,
+        purpose: "email_verification",
+        code: otpCode,
+        expiresAt,
+        locale: options?.locale,
+      });
+    } catch (err) {
+      console.error("[auth-mail]", {
+        event: "auth_otp_dispatch_failed",
+        purpose: "email_verification",
+        userId: createdUser.id,
+        ...redactMailError(err),
+      });
+    }
 
     const userDto = await getSafeUserWithMemberships(createdUser.id);
     if (!userDto) {

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { TRIP_REFERENCE_REGEX, UUID_REGEX } from "./account.validator.js";
-import { normalizedEmailSchema } from "./auth.validator.js";
+import { fullNameSchema, normalizedEmailSchema } from "./auth.validator.js";
 
 export const UTC_MONTH_REGEX = /^\d{4}-(0[1-9]|1[0-2])$/;
 export const STATEMENT_ID_REGEX = /^STM-\d{4}-(0[1-9]|1[0-2])$/;
@@ -71,7 +71,7 @@ const optionalFullNameSchema = z.preprocess((value) => {
     return undefined;
   }
   return value;
-}, z.string().trim().min(2, "Full name must be at least 2 characters").max(120, "Full name is too long").optional());
+}, fullNameSchema.optional());
 
 export const corporateOverviewQuerySchema = z
   .object({
@@ -144,6 +144,7 @@ export const inviteCorporateMemberBodySchema = z
     email: normalizedEmailSchema,
     role: z.enum(CORPORATE_ROLES).default("employee"),
     fullName: optionalFullNameSchema,
+    locale: z.enum(["ar", "en", "fr"]).optional(),
   })
   .strict();
 

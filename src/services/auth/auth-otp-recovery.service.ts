@@ -7,7 +7,10 @@ import {
   hashPassword,
   verifyOtpCodeHash,
 } from "../../utils/crypto.js";
+import type { SupportedEmailLocale } from "../../utils/email-sanitize.js";
 import type { ResetPasswordBody } from "../../validators/auth.validator.js";
+import { redactMailError } from "../mail/mail-transport.js";
+import { createEmailDeliveryUnavailableError } from "../notification.service.js";
 import type { OtpDispatcher } from "../notification.service.js";
 import {
   activatePendingInvitations,
@@ -31,8 +34,26 @@ export function createAuthOtpRecoveryActions(
 ) {
   const { nodeEnv, otpPepper, otpDispatcher, otpResendCooldownMs } = options;
 
+  async function dispatchOtp(
+    payload: Parameters<OtpDispatcher>[0],
+    meta: { userId?: string; throwOnError: boolean },
+  ): Promise<void> {
+    try {
+      await otpDispatcher(payload);
+    } catch (err) {
+      console.error("[auth-mail]", {
+        event: "auth_otp_dispatch_failed",
+        purpose: payload.purpose,
+        ...(meta.userId ? { userId: meta.userId } : {}),
+        ...redactMailError(err),
+      });
+      if (meta.throwOnError) throw createEmailDeliveryUnavailableError();
+    }
+  }
+
   async function resendEmailVerification(
     userId: string,
+    opts?: { locale?: SupportedEmailLocale },
   ): Promise<{ message: string; expiresAt: string }> {
     const dispatchPayload = await prisma.$transaction(async (tx) => {
       const lockedUsers = await tx.$queryRaw<
@@ -114,12 +135,14 @@ export function createAuthOtpRecoveryActions(
       };
     });
 
-    await otpDispatcher({
-      email: dispatchPayload.email,
-      purpose: "email_verification",
-      code: dispatchPayload.code,
-      expiresAt: dispatchPayload.expiresAt,
-    });
+    await dispatchOtp(
+      {
+        ...dispatchPayload,
+        purpose: "email_verification",
+        locale: opts?.locale,
+      },
+      { userId, throwOnError: true },
+    );
 
     return {
       message: "Verification code sent",
@@ -253,7 +276,10 @@ export function createAuthOtpRecoveryActions(
     return { user: userDto };
   }
 
-  async function forgotPassword(email: string): Promise<{ message: string }> {
+  async function forgotPassword(
+    email: string,
+    opts?: { locale?: SupportedEmailLocale },
+  ): Promise<{ message: string }> {
     const genericResponse = {
       message:
         "If an account with that email exists, a password reset code has been sent.",
@@ -324,12 +350,12 @@ export function createAuthOtpRecoveryActions(
     });
 
     if (dispatchPayload) {
-      await otpDispatcher({
-        email: dispatchPayload.email,
-        purpose: "password_reset",
-        code: dispatchPayload.code,
-        expiresAt: dispatchPayload.expiresAt,
-      });
+      // Fire-and-forget on the HTTP path so response latency never reveals account existence;
+      // dispatchOtp swallows and logs errors when throwOnError is false.
+      void dispatchOtp(
+        { ...dispatchPayload, purpose: "password_reset", locale: opts?.locale },
+        { throwOnError: false },
+      );
     }
 
     return genericResponse;

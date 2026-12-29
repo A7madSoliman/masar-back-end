@@ -1,0 +1,125 @@
+# MASAR Backend API & Transactional Email Reference (`BE-007`)
+
+All endpoints return unified **JSend** envelopes (`success`, `fail`, `error`) as required by [CONSTITUTION.md](CONSTITUTION.md).
+
+## 1. Public Route Summary
+
+| Prefix              | Purpose                                                        |
+| ------------------- | -------------------------------------------------------------- |
+| `GET /health`       | Liveness & PostgreSQL readiness check (dedicated rate limiter) |
+| `/api/v1/auth`      | Single Identity auth, OTP verification, password reset, Google |
+| `/api/v1/booking`   | Fleet search, quote revalidation, expiring holds, checkout     |
+| `/api/v1/account`   | Authenticated personal overview, bookings, receipts, profile   |
+| `/api/v1/corporate` | Tenant-scoped overview, trips, derived `STM-YYYY-MM`, members  |
+| `/api/v1/inquiries` | Public contact & corporate inquiry submissions (`BE-007`)      |
+
+---
+
+## 2. `POST /api/v1/inquiries`
+
+Public contact inquiry endpoint aligned with `masar-front-end`'s Contact Us form. Optionally links `userId` server-side when a valid session cookie is present; invalid or expired cookies degrade gracefully to anonymous submission.
+
+- **Authentication:** Optional (`optionalAuth` via `HttpOnly` cookie).
+- **Rate Limits (executed before auth & DB work):**
+  - IP bucket: `5` requests / `15` minutes (IPv6 `/56`-safe keying).
+  - Normalized email bucket: `3` requests / `15` minutes.
+- **Payload Cap:** Global `100kb` JSON limit plus strict Zod field bounds.
+
+### Request Body (`.strict()`)
+
+Unknown fields (including `userId`, `status`, `reference`, or `id`) return `400 VALIDATION_ERROR`.
+
+| Field         | Type                       | Validation / Normalization                                                              |
+| ------------- | -------------------------- | --------------------------------------------------------------------------------------- |
+| `topic`       | `"general" \| "corporate"` | Optional; defaults to `"general"`                                                       |
+| `fullName`    | `string`                   | Trimmed, `3–80` chars; CR/LF and ASCII control characters rejected                      |
+| `email`       | `string`                   | Trimmed, lowercased, max `254`, valid email                                             |
+| `phone`       | `string`                   | Arabic-Indic/Persian digits normalized, separators stripped, `00` → `+`, E.164 (`8–15`) |
+| `countryCode` | `string` (optional)        | Optional `+` dial prefix matching `/^\+[1-9]\d{0,3}$/` (bare `"+"` rejected)            |
+| `message`     | `string`                   | `\r\n?` normalized to `\n`, trimmed, `10–2000` chars; unsupported control chars blocked |
+| `locale`      | `"ar" \| "en" \| "fr"`     | Optional; falls back to `Accept-Language` header, then `"ar"`                           |
+
+### Responses
+
+- **`201 Created`** (JSend `success`):
+
+  ```json
+  {
+    "status": "success",
+    "data": {
+      "inquiry": {
+        "id": "b1f0c5b4-0000-4000-8000-000000000000",
+        "reference": "INQ-20261229-0001",
+        "topic": "general",
+        "status": "new",
+        "locale": "en",
+        "createdAt": "2026-12-29T16:00:00.000Z"
+      }
+    }
+  }
+  ```
+
+  _(Omits `userId` and internal email delivery fields `notificationStatus` / `notifiedAt`.)_
+
+- **`400 Bad Request`**: `VALIDATION_ERROR` (with `fields`) or `INVALID_JSON`.
+- **`413 Payload Too Large`**: `PAYLOAD_TOO_LARGE`.
+- **`429 Too Many Requests`**: `RATE_LIMIT_EXCEEDED`.
+- **`503 Service Unavailable`**: `INQUIRY_REFERENCE_EXHAUSTED` when the daily `inquiry:YYYYMMDD` sequence exceeds `9999` (transaction rolls back; no row persisted and no email dispatched).
+
+### Persistence & Email Failure Semantics
+
+1. Atomically allocate `inquiry:YYYYMMDD` in `reference_counters` and persist the `inquiries` row (`status = "new"`, `notification_status = "pending"`).
+2. Strictly outside the database transaction, dispatch:
+   - **Ops Notification:** Sent to `INQUIRY_CORPORATE_EMAIL ?? INQUIRY_NOTIFY_EMAIL` (for `corporate`) or `INQUIRY_NOTIFY_EMAIL` (for `general`) with `Reply-To` set to the customer email and escaped HTML + plain-text content.
+   - **Customer Auto-Reply:** Localized (`ar` RTL, `en`, `fr`) static confirmation containing only the `INQ-YYYYMMDD-NNNN` reference and topic label (**zero** raw message reflection).
+3. Both sends are independently failure-isolated via `Promise.allSettled`. SMTP failures record `notification_status = "failed"` and redacted diagnostics without losing the inquiry or failing the `201 Created` response. When `EMAIL_PROVIDER=console`, `notification_status` is recorded as `"skipped"`.
+
+---
+
+## 3. Transactional Email Integration & Environment Variables
+
+All transactional emails use `src/services/mail/mail-transport.ts` (lazy Nodemailer SMTP instantiation on first `send()`, zero `verify()` calls at boot, `requireTLS` enforced on `secure: false` in `production` or whenever SMTP auth is configured, bounded timeouts, graceful `close()` on shutdown) and localized RTL-safe HTML + plain-text templates (`src/services/mail/mail-templates.ts`).
+
+| Variable                  | Default                        | Rules                                                                           |
+| ------------------------- | ------------------------------ | ------------------------------------------------------------------------------- |
+| `EMAIL_PROVIDER`          | `console`                      | `console` (safe dev/CI fallback) or `smtp`                                      |
+| `SMTP_HOST`               | —                              | Required when `EMAIL_PROVIDER=smtp` (CRLF-free)                                 |
+| `SMTP_PORT`               | `587`                          | `1–65535` (`465` defaults `SMTP_SECURE=true`, `587` defaults `false`/STARTTLS)  |
+| `SMTP_SECURE`             | derived from `SMTP_PORT`       | Explicit `"true"` or `"false"`                                                  |
+| `SMTP_USER`               | —                              | Paired with `SMTP_PASS`; required in `production` when `EMAIL_PROVIDER=smtp`    |
+| `SMTP_PASS`               | —                              | Paired with `SMTP_USER`; placeholders/low-entropy rejected in `production` SMTP |
+| `SMTP_TIMEOUT_MS`         | `10000`                        | `1000–60000`; socket timeout is `1.5×` capped at `60000` ms                     |
+| `EMAIL_FROM`              | `MASAR <no-reply@masar.local>` | Required when `EMAIL_PROVIDER=smtp` (`Name <addr>` or bare email)               |
+| `INQUIRY_NOTIFY_EMAIL`    | `concierge@masar.local`        | Required when `EMAIL_PROVIDER=smtp`                                             |
+| `INQUIRY_CORPORATE_EMAIL` | falls back to notify email     | Optional dedicated ops inbox for `topic = "corporate"`                          |
+
+- **Corporate Invite Links:** Built from the validated `FRONTEND_ORIGIN` as `${FRONTEND_ORIGIN}/${locale}/dashboard/accept-invite?token=${rawToken}` (never logged in plaintext). `POST /api/v1/corporate/members/invite` accepts an optional `locale` (`"ar" | "en" | "fr"`), defaulting to `Accept-Language` → `"ar"`.
+- **Failure Semantics Across Workflows:**
+  - `POST /api/v1/auth/signup`, `POST /api/v1/auth/forgot-password`, `POST /api/v1/corporate/members/invite`, and `POST /api/v1/inquiries`: catch, log redacted diagnostics (never OTPs, raw tokens, SMTP passwords, or raw inquiry messages), and preserve the committed response.
+  - `POST /api/v1/auth/verify-email/resend` and `POST /api/v1/corporate/members/:memberId/resend-invite`: map SMTP transport failures to `503 EMAIL_DELIVERY_UNAVAILABLE`.
+- **Production Safety Warning:** Running `NODE_ENV=production` with `EMAIL_PROVIDER=console` is permitted (for staging previews) and emits a clear startup warning so operators do not forget to configure SMTP before launch.
+
+---
+
+## 4. Local SMTP Smoke Test (Mailpit)
+
+To verify real SMTP delivery and RTL/LTR rendering locally without sending external mail:
+
+```powershell
+# 1. Start Mailpit (SMTP :1025, Web UI :8025)
+docker run --rm -p 1025:1025 -p 8025:8025 axllent/mailpit
+
+# 2. Run the backend against Mailpit
+$env:EMAIL_PROVIDER="smtp"
+$env:SMTP_HOST="127.0.0.1"
+$env:SMTP_PORT="1025"
+$env:SMTP_SECURE="false"
+$env:EMAIL_FROM="MASAR <no-reply@masar.local>"
+$env:INQUIRY_NOTIFY_EMAIL="concierge@masar.local"
+$env:INQUIRY_CORPORATE_EMAIL="corporate@masar.local"
+pnpm dev
+
+# 3. Inspect captured multipart HTML/plain-text emails at http://localhost:8025
+#    Verify Arabic RTL rendering and that corporate invite links point to:
+#    http://localhost:3000/<locale>/dashboard/accept-invite?token=<64-hex>
+```

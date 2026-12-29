@@ -1,6 +1,12 @@
-import { app } from "./app.js";
+import { app, defaultMailTransport } from "./app.js";
 import { env } from "./config/env.js";
 import { disconnectPrisma } from "./config/prisma.js";
+
+if (env.NODE_ENV === "production" && env.EMAIL_PROVIDER === "console") {
+  console.warn(
+    "[mail-config] EMAIL_PROVIDER=console is active in production; transactional emails will NOT be delivered over SMTP.",
+  );
+}
 
 const server = app.listen(env.PORT, () => {
   console.log(
@@ -19,9 +25,10 @@ async function shutdown(signal: string): Promise<void> {
 
   server.close(async (closeError) => {
     try {
+      await defaultMailTransport.close();
       await disconnectPrisma();
     } catch (disconnectError) {
-      console.error("Failed to disconnect Prisma cleanly:", disconnectError);
+      console.error("Failed to close resources cleanly:", disconnectError);
       process.exit(1);
     }
 

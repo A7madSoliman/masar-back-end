@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  fullNameSchema,
   isWithinBcryptByteLimit,
   phoneSchema,
   strongPasswordSchema,
@@ -51,12 +52,7 @@ const optionalSearchSchema = z
 
 export const updateProfileBodySchema = z
   .object({
-    fullName: z
-      .string()
-      .trim()
-      .min(2, "Full name must be at least 2 characters")
-      .max(120, "Full name is too long")
-      .optional(),
+    fullName: fullNameSchema.optional(),
     phone: phoneSchema.nullable().optional(),
   })
   .refine(
