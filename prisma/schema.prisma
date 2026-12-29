@@ -106,6 +106,15 @@ enum InquiryStatus {
   @@map("inquiry_status")
 }
 
+enum InquiryNotificationStatus {
+  pending
+  sent
+  failed
+  skipped
+
+  @@map("inquiry_notification_status")
+}
+
 enum SupportedLocale {
   ar
   en
@@ -131,6 +140,7 @@ model User {
   sentInvitations     OrganizationMember[] @relation("InvitedByUser")
   bookingHolds        BookingHold[]
   trips               Trip[]
+  inquiries           Inquiry[]
 
   @@map("users")
 }
@@ -383,17 +393,24 @@ model Receipt {
 }
 
 model Inquiry {
-  id          String          @id @default(uuid()) @db.Uuid
-  topic       InquiryTopic
-  fullName    String          @map("full_name") @db.VarChar(120)
-  email       String          @db.VarChar(254)
-  countryCode String          @map("country_code") @db.VarChar(8)
-  phone       String          @db.VarChar(32)
-  message     String
-  locale      SupportedLocale
-  status      InquiryStatus   @default(new)
-  createdAt   DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  id                 String                    @id @default(uuid()) @db.Uuid
+  reference          String                    @unique @db.VarChar(20)
+  userId             String?                   @map("user_id") @db.Uuid
+  topic              InquiryTopic
+  fullName           String                    @map("full_name") @db.VarChar(120)
+  email              String                    @db.VarChar(254)
+  countryCode        String?                   @map("country_code") @db.VarChar(8)
+  phone              String                    @db.VarChar(32)
+  message            String
+  locale             SupportedLocale
+  status             InquiryStatus             @default(new)
+  notificationStatus InquiryNotificationStatus @default(pending) @map("notification_status")
+  notifiedAt         DateTime?                 @map("notified_at") @db.Timestamptz(6)
+  createdAt          DateTime                  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
 
   @@index([status, createdAt(sort: Desc)])
+  @@index([email, createdAt(sort: Desc)])
   @@map("inquiries")
 }

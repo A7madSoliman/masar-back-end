@@ -4,6 +4,7 @@ import type {
   TripScope,
 } from "../../generated/prisma/enums.js";
 import { verifyGuestHoldToken } from "../../utils/references.js";
+export { incrementReferenceCounter } from "../../utils/reference-counter.js";
 import type { SafeCardMetadata } from "../payment-gateway.service.js";
 import {
   IN_FLIGHT_HOLD_GRACE_MS,
@@ -188,21 +189,6 @@ export async function lockVehicleClassRow(
   await tx.$queryRaw<Array<{ id: string }>>`
     SELECT id FROM vehicle_classes WHERE id = ${vehicleClassId}::uuid FOR UPDATE
   `;
-}
-
-export async function incrementReferenceCounter(
-  tx: Prisma.TransactionClient,
-  scope: string,
-): Promise<number> {
-  const rows = await tx.$queryRaw<Array<{ value: number }>>`
-    INSERT INTO "reference_counters" ("scope", "value", "updated_at")
-    VALUES (${scope}, 1, NOW())
-    ON CONFLICT ("scope") DO UPDATE
-    SET "value" = "reference_counters"."value" + 1,
-        "updated_at" = NOW()
-    RETURNING "value"
-  `;
-  return rows[0]?.value ?? 0;
 }
 
 export function mapHoldToDto(

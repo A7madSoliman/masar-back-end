@@ -4,6 +4,7 @@ export const MAX_REFERENCE_SEQUENCE = 9999;
 
 const TRIP_REFERENCE_REGEX = /^MSR-(\d{8})-(\d{4})$/;
 const RECEIPT_REFERENCE_REGEX = /^RCP-(\d{6})-(\d{4})$/;
+const INQUIRY_REFERENCE_REGEX = /^INQ-(\d{8})-(\d{4})$/;
 
 export function formatUtcDateStamp(date: Date): string {
   const year = date.getUTCFullYear().toString().padStart(4, "0");
@@ -24,6 +25,10 @@ export function tripReferenceCounterScope(date: Date): string {
 
 export function receiptReferenceCounterScope(date: Date): string {
   return `receipt:${formatUtcMonthStamp(date)}`;
+}
+
+export function inquiryReferenceCounterScope(date: Date): string {
+  return `inquiry:${formatUtcDateStamp(date)}`;
 }
 
 export function formatTripReference(date: Date, sequence: number): string {
@@ -50,6 +55,19 @@ export function formatReceiptReference(date: Date, sequence: number): string {
     );
   }
   return `RCP-${formatUtcMonthStamp(date)}-${sequence.toString().padStart(4, "0")}`;
+}
+
+export function formatInquiryReference(date: Date, sequence: number): string {
+  if (
+    !Number.isInteger(sequence) ||
+    sequence < 1 ||
+    sequence > MAX_REFERENCE_SEQUENCE
+  ) {
+    throw new RangeError(
+      `Inquiry reference sequence must be an integer between 1 and ${MAX_REFERENCE_SEQUENCE}`,
+    );
+  }
+  return `INQ-${formatUtcDateStamp(date)}-${sequence.toString().padStart(4, "0")}`;
 }
 
 export interface ParsedReferenceSequence {
@@ -89,6 +107,24 @@ export function parseReceiptReferenceSequence(
   }
   return {
     scope: `receipt:${monthStamp}`,
+    value: Number.parseInt(sequenceText, 10),
+  };
+}
+
+export function parseInquiryReferenceSequence(
+  reference: string,
+): ParsedReferenceSequence | null {
+  const match = INQUIRY_REFERENCE_REGEX.exec(reference);
+  if (!match) {
+    return null;
+  }
+  const dateStamp = match[1];
+  const sequenceText = match[2];
+  if (!dateStamp || !sequenceText) {
+    return null;
+  }
+  return {
+    scope: `inquiry:${dateStamp}`,
     value: Number.parseInt(sequenceText, 10),
   };
 }

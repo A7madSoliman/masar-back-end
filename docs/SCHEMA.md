@@ -13,6 +13,7 @@ This document defines the approved PostgreSQL relational schema blueprint for `m
   - Trip reference: `MSR-YYYYMMDD-NNNN` (`^MSR-\d{8}-\d{4}$`)
   - Individual prepaid receipt reference: `RCP-YYYYMM-NNNN` (`^RCP-\d{6}-\d{4}$`)
   - Corporate monthly statement ID: `STM-YYYY-MM` (**derived**, never stored as a table)
+  - Public contact inquiry reference: `INQ-YYYYMMDD-NNNN` (`^INQ-\d{8}-\d{4}$`)
 
 ## Entity Overview
 
@@ -23,8 +24,8 @@ vehicle_classes ──< vehicle_models
 booking_holds >── vehicle_classes / vehicle_models
 booking_holds ──? trips ──1 payments ──1 receipts
 users / organizations / organization_members ──< trips
-reference_counters (standalone atomic trip/receipt reference sequences)
-inquiries (standalone public submissions)
+users ──< inquiries
+reference_counters (standalone atomic trip/receipt/inquiry reference sequences)
 ```
 
 ---
@@ -318,40 +319,49 @@ Immutable individual prepaid receipt issued 1:1 with each confirmed trip and pay
 
 ### 11. `inquiries`
 
-Public contact and corporate quote inquiries submitted via `/contact`.
+Public contact and corporate quote inquiries submitted via `/contact` (`POST /api/v1/inquiries`).
 
-| Column         | Type           | Constraints / Notes                                                           |
-| -------------- | -------------- | ----------------------------------------------------------------------------- |
-| `id`           | `UUID`         | PK                                                                            |
-| `topic`        | `VARCHAR(16)`  | `NOT NULL`, `CHECK (topic IN ('general', 'corporate'))`                       |
-| `full_name`    | `VARCHAR(120)` | `NOT NULL`                                                                    |
-| `email`        | `VARCHAR(254)` | `NOT NULL`                                                                    |
-| `country_code` | `VARCHAR(8)`   | `NOT NULL`                                                                    |
-| `phone`        | `VARCHAR(32)`  | `NOT NULL`                                                                    |
-| `message`      | `TEXT`         | `NOT NULL`                                                                    |
-| `locale`       | `CHAR(2)`      | `NOT NULL`, `CHECK (locale IN ('ar', 'en', 'fr'))`                            |
-| `status`       | `VARCHAR(16)`  | `NOT NULL DEFAULT 'new'`, `CHECK (status IN ('new', 'reviewed', 'archived'))` |
-| `created_at`   | `TIMESTAMPTZ`  | `NOT NULL DEFAULT NOW()`                                                      |
+| Column                | Type           | Constraints / Notes                                                                 |
+| --------------------- | -------------- | ----------------------------------------------------------------------------------- |
+| `id`                  | `UUID`         | PK                                                                                  |
+| `reference`           | `VARCHAR(20)`  | `NOT NULL`, `UNIQUE`, `CHECK (reference ~ '^INQ-[0-9]{8}-[0-9]{4}$')`               |
+| `user_id`             | `UUID`         | `NULL`, FK → `users(id)` (`ON DELETE SET NULL`) — linked only when authenticated    |
+| `topic`               | `VARCHAR(16)`  | `NOT NULL`, `CHECK (topic IN ('general', 'corporate'))`                             |
+| `full_name`           | `VARCHAR(120)` | `NOT NULL`                                                                          |
+| `email`               | `VARCHAR(254)` | `NOT NULL`, `CHECK (email = lower(btrim(email)) AND length(email) > 0)`             |
+| `country_code`        | `VARCHAR(8)`   | `NULL` (optional when canonical E.164 `phone` is supplied)                          |
+| `phone`               | `VARCHAR(32)`  | `NOT NULL` (normalized E.164, 8–15 digits)                                          |
+| `message`             | `TEXT`         | `NOT NULL`, `CHECK (length(btrim(message)) >= 10)`                                  |
+| `locale`              | `CHAR(2)`      | `NOT NULL`, `CHECK (locale IN ('ar', 'en', 'fr'))`                                  |
+| `status`              | `VARCHAR(16)`  | `NOT NULL DEFAULT 'new'`, `CHECK (status IN ('new', 'reviewed', 'archived'))`       |
+| `notification_status` | `VARCHAR(16)`  | `NOT NULL DEFAULT 'pending'`, `CHECK (IN ('pending', 'sent', 'failed', 'skipped'))` |
+| `notified_at`         | `TIMESTAMPTZ`  | `NULL` (set when post-commit SMTP notification succeeds)                            |
+| `created_at`          | `TIMESTAMPTZ`  | `NOT NULL DEFAULT NOW()`                                                            |
 
-**Index:** `(status, created_at DESC)`
+**Indexes:**
+
+- `(status, created_at DESC)`
+- `(email, created_at DESC)`
+- Partial index (`inquiries_user_id_created_at_idx`): `(user_id, created_at DESC) WHERE user_id IS NOT NULL`
 
 ---
 
 ### 12. `reference_counters`
 
-Atomic, row-locked sequence allocators backing deterministic trip (`MSR-YYYYMMDD-NNNN`) and receipt (`RCP-YYYYMM-NNNN`) references.
+Atomic, row-locked sequence allocators backing deterministic trip (`MSR-YYYYMMDD-NNNN`), receipt (`RCP-YYYYMM-NNNN`), and inquiry (`INQ-YYYYMMDD-NNNN`) references.
 
 | Column       | Type          | Constraints / Notes                                                         |
 | ------------ | ------------- | --------------------------------------------------------------------------- |
-| `scope`      | `VARCHAR(32)` | PK — `trip:YYYYMMDD` or `receipt:YYYYMM`                                    |
+| `scope`      | `VARCHAR(32)` | PK — `trip:YYYYMMDD`, `receipt:YYYYMM`, or `inquiry:YYYYMMDD`               |
 | `value`      | `INTEGER`     | `NOT NULL DEFAULT 0`, `CHECK (value >= 0)` — last allocated sequence ≤ 9999 |
 | `updated_at` | `TIMESTAMPTZ` | `NOT NULL`                                                                  |
 
 **Allocation rules:**
 
 - Checkout Stage 3 locks rows in strict order (`booking_holds` → `trip:YYYYMMDD` → `receipt:YYYYMM`) and increments each counter via `INSERT ... ON CONFLICT DO UPDATE ... RETURNING value` inside the same transaction that consumes the hold and creates `trips`/`receipts`.
-- Sequences above `9999` roll back finalization and surface `503 CHECKOUT_REFERENCE_EXHAUSTED`; no random retry loop or duplicate charge is possible.
-- The migration backfills counters from pre-existing trip/receipt references, and `prisma/seed.ts` advances them with `GREATEST(...)` for seeded rows so deterministic allocations never collide.
+- Inquiry creation increments `inquiry:YYYYMMDD` inside the same transaction that inserts the `inquiries` row (shared `incrementReferenceCounter` helper in `src/utils/reference-counter.ts`).
+- Sequences above `9999` roll back and surface `503 CHECKOUT_REFERENCE_EXHAUSTED` (checkout) or `503 INQUIRY_REFERENCE_EXHAUSTED` (inquiries); no random retry loop or duplicate row is possible.
+- Migrations backfill counters from pre-existing trip/receipt/inquiry references with `GREATEST(...)`, and `prisma/seed.ts` advances trip/receipt counters with `GREATEST(...)` so deterministic allocations never collide.
 
 ---
 
