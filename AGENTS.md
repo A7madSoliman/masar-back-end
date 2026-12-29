@@ -22,6 +22,7 @@ Start with [docs/CONSTITUTION.md](docs/CONSTITUTION.md). Load [docs/SCHEMA.md](d
 ## 3. Constitution & Schema Compliance
 
 - Strictly obey [docs/CONSTITUTION.md](docs/CONSTITUTION.md) on every route, controller, service, middleware, validator, Prisma query, and test.
+- Keep `src/` modules focused (~150–400 lines; split above ~500 lines), strictly acyclic, and zero-overhead—preserving atomic `prisma.$transaction` blocks and `FOR UPDATE` lock sequences intact per [docs/CONSTITUTION.md](docs/CONSTITUTION.md) §9.
 - Keep database models, constraints, indexes, and terminology aligned with [docs/SCHEMA.md](docs/SCHEMA.md).
 - Follow the milestone order and scope boundaries in [docs/ROADMAP.md](docs/ROADMAP.md).
 - Never pass raw `req.body`, `req.params`, or `req.query` directly to Prisma/DB calls.

@@ -12,7 +12,7 @@ src/
 ├── config/           # Validated environment variables, constants, and logger config
 ├── routes/           # Express routers mapping HTTP verbs/paths to middlewares & controllers
 ├── controllers/      # Thin HTTP handlers: read validated input, call services, return JSend
-├── services/         # Domain logic, authorization rules, and Prisma queries/transactions
+├── services/         # Domain logic, authorization rules, and Prisma queries/transactions (flat or 1-level domain folders)
 ├── middlewares/      # Auth, RBAC/tenant guards, Zod validation, rate limiting, error handler
 ├── validators/       # Zod schemas for body, params, and query on every endpoint
 ├── utils/            # Pure helpers (JSend builders, AppError, references, dates, money)
@@ -112,3 +112,14 @@ Use **`prisma.$transaction`** for every atomic or race-sensitive workflow:
 - **Mandatory health endpoint:** Expose `GET /health` returning HTTP `200` with JSend `{ "status": "success", "data": { "status": "ok", ... } }` (including DB connectivity verification when applicable, returning `503` JSend `error` if unhealthy).
 - **Money representation:** Store and calculate all monetary values in **integer cents** (`fare_cents`, `amount_cents`, `base_fare_cents`, `hourly_rate_cents`, `price_delta_cents`). Never use floating-point numbers for money. Currency defaults to `'USD'` (matching frontend whole illustrative USD values, e.g., `$120` = `12000`).
 - **Time representation:** Store all instants in **UTC** using PostgreSQL `TIMESTAMPTZ` (ISO-8601 UTC on the wire). Never hardcode a display timezone into persisted timestamps; presentation in `Africa/Cairo` belongs at the frontend/formatting layer.
+
+## 9. Module Size, Folder Structure & Performance Discipline
+
+- **Module size budget:** Target **~150–400 lines** per TypeScript module in `src/`. Any non-generated `src/` module growing past **~500 lines** must be split along clear use-case or responsibility seams (or carry an explicit architectural justification when an indivisible state machine requires it). Leave `prisma/seed.ts`, applied SQL migrations, and generated Prisma files untouched.
+- **Single responsibility & lightweight folder structure:** Group service logic by domain use-case (following `corporate-trips`, `corporate-statements`, `corporate-members`, `corporate-invites`, or 1-level domain folders such as `src/services/auth/`, `src/services/account/`, and `src/services/booking/`). Do not nest deeper than `src/services/<domain>/<module>.ts`, do not create empty placeholder directories, and avoid `export *` barrel files—expose explicit, narrow named exports from top-level `<domain>.service.ts` entrypoints.
+- **Naming conventions:** Use lowercase `kebab-case` for files and folders (`*.routes.ts`, `*.controller.ts`, `*.service.ts`, `*.validator.ts`, `*.middleware.ts`, `*-mapper.ts`), `PascalCase` for types/interfaces, `camelCase` for functions/factories (`create*Service`), and `SCREAMING_SNAKE_CASE` for true module constants and explicit Prisma `*_SELECT` objects.
+- **Strictly acyclic dependency graph:** Imports (both runtime values and `import type`) must form a strict directed acyclic graph (`app` → `routes` → `controllers` → `services/<domain>.service.ts` → `services/<domain>/*` → `utils` / `config`). Internal domain sub-modules must never import upward from their parent façade or laterally across unrelated domain services; promote genuinely shared pure helpers (such as pagination metadata) to `src/utils/`.
+- **Performance-first Anti-Bloat discipline:** Modularization must remain **zero-cost at runtime**:
+  - Do not introduce speculative repository/adapter classes, DI containers, runtime proxies, or extra async indirection layers over Prisma.
+  - Never split an atomic `prisma.$transaction` block or raw `FOR UPDATE` / `pg_advisory_xact_lock` sequence across abstractions in a way that adds extra database round-trips, obscures lock ordering, or widens lock hold durations.
+  - Keep external network I/O (payment gateway capture, OAuth token verification, notification dispatch) strictly outside database transactions and row locks unless an explicit lock invariant requires otherwise.
