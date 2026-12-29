@@ -6,7 +6,10 @@ import type {
   TripLifecycleStatus,
   TripPaymentStatus,
 } from "../generated/prisma/enums.js";
-import type { PaginationMetaDto } from "./account.service.js";
+export {
+  buildPaginationMeta,
+  type PaginationMetaDto,
+} from "../utils/pagination.js";
 
 export interface CorporateTripReceiptSummaryDto {
   id: string;
@@ -128,19 +131,6 @@ export function getUtcMonthBounds(month: string): {
   return {
     start: new Date(Date.UTC(year, monthNumber - 1, 1, 0, 0, 0, 0)),
     nextStart: new Date(Date.UTC(year, monthNumber, 1, 0, 0, 0, 0)),
-  };
-}
-
-export function buildPaginationMeta(
-  page: number,
-  limit: number,
-  total: number,
-): PaginationMetaDto {
-  return {
-    page,
-    limit,
-    total,
-    totalPages: total === 0 ? 0 : Math.ceil(total / limit),
   };
 }
 

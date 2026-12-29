@@ -4,7 +4,7 @@ import type { CorporateRole, MemberStatus } from "../generated/prisma/enums.js";
 import type { CorporateContext } from "../types/express.js";
 import { AppError } from "../utils/app-error.js";
 import type { ListCorporateMembersQuery } from "../validators/corporate.validator.js";
-import type { PaginationMetaDto } from "./account.service.js";
+import type { PaginationMetaDto } from "../utils/pagination.js";
 import { buildPaginationMeta } from "./corporate-trip-mapper.js";
 
 export interface CorporateMemberSummaryDto {
