@@ -78,7 +78,7 @@ Unknown fields (including `userId`, `status`, `reference`, or `id`) return `400 
 
 ## 3. Transactional Email Integration & Environment Variables
 
-All transactional emails use `src/services/mail/mail-transport.ts` (lazy Nodemailer SMTP instantiation on first `send()`, zero `verify()` calls at boot, bounded timeouts, graceful `close()` on shutdown) and localized RTL-safe HTML + plain-text templates (`src/services/mail/mail-templates.ts`).
+All transactional emails use `src/services/mail/mail-transport.ts` (lazy Nodemailer SMTP instantiation on first `send()`, zero `verify()` calls at boot, `requireTLS` enforced on `secure: false` in `production` or whenever SMTP auth is configured, bounded timeouts, graceful `close()` on shutdown) and localized RTL-safe HTML + plain-text templates (`src/services/mail/mail-templates.ts`).
 
 | Variable                  | Default                        | Rules                                                                           |
 | ------------------------- | ------------------------------ | ------------------------------------------------------------------------------- |

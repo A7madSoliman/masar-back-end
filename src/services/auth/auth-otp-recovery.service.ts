@@ -350,7 +350,9 @@ export function createAuthOtpRecoveryActions(
     });
 
     if (dispatchPayload) {
-      await dispatchOtp(
+      // Fire-and-forget on the HTTP path so response latency never reveals account existence;
+      // dispatchOtp swallows and logs errors when throwOnError is false.
+      void dispatchOtp(
         { ...dispatchPayload, purpose: "password_reset", locale: opts?.locale },
         { throwOnError: false },
       );

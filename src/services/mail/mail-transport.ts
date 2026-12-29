@@ -44,6 +44,8 @@ export interface SmtpTransportConfig {
   pass?: string;
   timeoutMs: number;
   from: string;
+  nodeEnv?: Env["NODE_ENV"];
+  requireTls?: boolean;
   rejectUnauthorized?: boolean;
 }
 
@@ -190,11 +192,15 @@ export function createSmtpMailTransport(
 
     const timeouts = computeSmtpTimeouts(config.timeoutMs);
     const hasAuth = Boolean(config.user && config.pass);
+    const requireTLS = config.secure
+      ? false
+      : (config.requireTls ?? (config.nodeEnv === "production" || hasAuth));
 
     transporter = nodemailer.createTransport({
       host: config.host,
       port: config.port,
       secure: config.secure,
+      requireTLS,
       ...timeouts,
       ...(hasAuth
         ? {
@@ -299,6 +305,7 @@ export function createDefaultMailTransport(
       pass: config.SMTP_PASS,
       timeoutMs: config.SMTP_TIMEOUT_MS,
       from: config.EMAIL_FROM,
+      nodeEnv: config.NODE_ENV,
     });
   }
 

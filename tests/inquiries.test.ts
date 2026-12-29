@@ -338,6 +338,50 @@ describe("BE-007 Contact Inquiries API & End-to-End Mail Wiring", () => {
     expect(boundaryMax.status).toBe(201);
   });
 
+  it("counts inquiry message length by Unicode code points to match PostgreSQL length()", async () => {
+    const testApp = createApp({
+      nodeEnv: "test",
+      enableRateLimit: false,
+      inquiries: {
+        now: () => FIXED_NOW,
+        inquiryDispatcher: async () => ({
+          status: "skipped",
+          notifiedAt: null,
+        }),
+      },
+    });
+
+    const fiveEmojis = "😀😀😀😀😀";
+    expect(fiveEmojis.length).toBe(10); // UTF-16 code units
+    expect([...fiveEmojis].length).toBe(5); // Unicode code points
+
+    const rejected = await request(testApp)
+      .post("/api/v1/inquiries")
+      .send({
+        fullName: "Emoji Test",
+        email: `emoji-short${TEST_DOMAIN}`,
+        phone: "+201001234567",
+        message: fiveEmojis,
+      });
+    expect(rejected.status).toBe(400);
+    expect(rejected.body.data.code).toBe("VALIDATION_ERROR");
+
+    const persistedShort = await prisma.inquiry.findFirst({
+      where: { email: `emoji-short${TEST_DOMAIN}` },
+    });
+    expect(persistedShort).toBeNull();
+
+    const accepted = await request(testApp)
+      .post("/api/v1/inquiries")
+      .send({
+        fullName: "Emoji Test",
+        email: `emoji-ok${TEST_DOMAIN}`,
+        phone: "+201001234567",
+        message: "😀".repeat(10),
+      });
+    expect(accepted.status).toBe(201);
+  });
+
   it("enforces dual IP and per-email rate limits (429 RATE_LIMIT_EXCEEDED)", async () => {
     const rateApp = createApp({
       nodeEnv: "test",
@@ -555,13 +599,15 @@ describe("BE-007 Contact Inquiries API & End-to-End Mail Wiring", () => {
     expect(capture.sent).toHaveLength(1);
     expect(capture.sent[0]!.raw).toContain('lang=3D"ar" dir=3D"rtl"');
 
-    // 2. Forgot password triggers French OTP email
+    // 2. Forgot password triggers French OTP email without blocking the HTTP path
     const forgotRes = await request(testApp)
       .post("/api/v1/auth/forgot-password")
       .set("Accept-Language", "fr-FR")
       .send({ email: `lina-admin${TEST_DOMAIN}` });
     expect(forgotRes.status).toBe(200);
-    expect(capture.sent).toHaveLength(2);
+    await vi.waitFor(() => {
+      expect(capture.sent).toHaveLength(2);
+    });
     expect(capture.sent[1]!.raw).toContain('lang=3D"fr" dir=3D"ltr"');
 
     // 3. Corporate invite triggers exact accept-invite URL in English
@@ -652,5 +698,51 @@ describe("BE-007 Contact Inquiries API & End-to-End Mail Wiring", () => {
     } finally {
       errorSpy.mockRestore();
     }
+  });
+
+  it("returns 200 immediately on forgot-password without awaiting slow SMTP dispatch", async () => {
+    await prisma.user.create({
+      data: {
+        email: `timing-check${TEST_DOMAIN}`,
+        fullName: "Timing Check",
+        emailVerifiedAt: new Date(),
+      },
+    });
+
+    let dispatched = false;
+    let resolveDispatch!: () => void;
+    const dispatchDone = new Promise<void>((resolve) => {
+      resolveDispatch = resolve;
+    });
+    const slowTransport: MailTransport = {
+      provider: "smtp",
+      async send() {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        dispatched = true;
+        resolveDispatch();
+        return { messageId: "<slow-ok>", provider: "smtp" };
+      },
+      async close() {},
+    };
+
+    const timingApp = createApp({
+      nodeEnv: "test",
+      enableRateLimit: false,
+      mail: { transport: slowTransport },
+      auth: { otpResendCooldownMs: 0 },
+    });
+
+    const startedAt = performance.now();
+    const res = await request(timingApp)
+      .post("/api/v1/auth/forgot-password")
+      .send({ email: `timing-check${TEST_DOMAIN}` });
+    const elapsedMs = performance.now() - startedAt;
+
+    expect(res.status).toBe(200);
+    expect(elapsedMs).toBeLessThan(150);
+    expect(dispatched).toBe(false);
+
+    await dispatchDone;
+    expect(dispatched).toBe(true);
   });
 });

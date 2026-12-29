@@ -1,3 +1,4 @@
+import net from "node:net";
 import nodemailer from "nodemailer";
 import type { Transporter } from "nodemailer";
 import { describe, expect, it, vi } from "vitest";
@@ -293,6 +294,7 @@ describe("BE-007 Mail Sanitization, MIME Transport & Templates", () => {
           host: "smtp.example.com",
           port: 587,
           secure: false,
+          requireTLS: true,
           connectionTimeout: 12_000,
           greetingTimeout: 12_000,
           socketTimeout: 18_000,
@@ -306,6 +308,158 @@ describe("BE-007 Mail Sanitization, MIME Transport & Templates", () => {
       expect(mockClose).toHaveBeenCalledTimes(1);
     } finally {
       createSpy.mockRestore();
+    }
+  });
+
+  it("enforces requireTLS in production and authenticated STARTTLS, allows unauthenticated dev Mailpit, and aborts before AUTH without STARTTLS", async () => {
+    const createSpy = vi.spyOn(nodemailer, "createTransport").mockReturnValue({
+      sendMail: vi.fn().mockResolvedValue({ messageId: "<msg-tls>" }),
+      close: vi.fn(),
+    } as unknown as Transporter);
+
+    try {
+      const prodUnauth = createSmtpMailTransport({
+        host: "smtp.example.com",
+        port: 587,
+        secure: false,
+        timeoutMs: 5_000,
+        from: "MASAR <no-reply@masar.example>",
+        nodeEnv: "production",
+      });
+      await prodUnauth.send({
+        to: "a@example.com",
+        subject: "Prod",
+        text: "Hi",
+        html: "<p>Hi</p>",
+      });
+      expect(createSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({ secure: false, requireTLS: true }),
+      );
+
+      const devAuth = createSmtpMailTransport({
+        host: "smtp.example.com",
+        port: 587,
+        secure: false,
+        user: "dev-user",
+        pass: "DevPass12345!",
+        timeoutMs: 5_000,
+        from: "MASAR <no-reply@masar.example>",
+        nodeEnv: "development",
+      });
+      await devAuth.send({
+        to: "a@example.com",
+        subject: "Dev auth",
+        text: "Hi",
+        html: "<p>Hi</p>",
+      });
+      expect(createSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({ secure: false, requireTLS: true }),
+      );
+
+      const devMailpit = createSmtpMailTransport({
+        host: "127.0.0.1",
+        port: 1025,
+        secure: false,
+        timeoutMs: 5_000,
+        from: "MASAR <no-reply@masar.local>",
+        nodeEnv: "development",
+      });
+      await devMailpit.send({
+        to: "a@example.com",
+        subject: "Mailpit",
+        text: "Hi",
+        html: "<p>Hi</p>",
+      });
+      expect(createSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({ secure: false, requireTLS: false }),
+      );
+
+      const implicitTls = createSmtpMailTransport({
+        host: "smtp.example.com",
+        port: 465,
+        secure: true,
+        user: "prod-user",
+        pass: "ProdPass12345!",
+        timeoutMs: 5_000,
+        from: "MASAR <no-reply@masar.example>",
+        nodeEnv: "production",
+      });
+      await implicitTls.send({
+        to: "a@example.com",
+        subject: "SMTPS",
+        text: "Hi",
+        html: "<p>Hi</p>",
+      });
+      expect(createSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({ secure: true, requireTLS: false }),
+      );
+    } finally {
+      createSpy.mockRestore();
+    }
+
+    // Real in-process plaintext TCP SMTP server that does NOT advertise STARTTLS
+    const receivedCommands: string[] = [];
+    const server = net.createServer((socket) => {
+      socket.write("220 fake-smtp.local ESMTP Ready\r\n");
+      let buffer = "";
+      socket.on("data", (chunk) => {
+        buffer += chunk.toString("utf8");
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() ?? "";
+        for (const line of lines) {
+          if (!line) continue;
+          receivedCommands.push(line);
+          const upper = line.toUpperCase();
+          if (upper.startsWith("EHLO") || upper.startsWith("HELO")) {
+            socket.write("250-fake-smtp.local\r\n250 AUTH PLAIN LOGIN\r\n");
+          } else if (upper.startsWith("QUIT")) {
+            socket.write("221 Bye\r\n");
+            socket.end();
+          } else {
+            socket.write("250 OK\r\n");
+          }
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const addr = server.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+
+    const secretPass = "SuperSecretNeverTransmit123";
+    const smtp = createSmtpMailTransport({
+      host: "127.0.0.1",
+      port,
+      secure: false,
+      user: "masar-user",
+      pass: secretPass,
+      timeoutMs: 3_000,
+      from: "MASAR <no-reply@masar.example>",
+      nodeEnv: "production",
+    });
+
+    try {
+      await expect(
+        smtp.send({
+          to: "victim@example.com",
+          subject: "Should abort",
+          text: "Sensitive body",
+          html: "<p>Sensitive body</p>",
+        }),
+      ).rejects.toThrow();
+
+      const transcript = receivedCommands.join("\n");
+      expect(transcript.toUpperCase()).not.toContain("AUTH");
+      expect(transcript).not.toContain(secretPass);
+      expect(transcript).not.toContain(
+        Buffer.from(`\0masar-user\0${secretPass}`).toString("base64"),
+      );
+      expect(transcript).not.toContain("MAIL FROM");
+    } finally {
+      await smtp.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 

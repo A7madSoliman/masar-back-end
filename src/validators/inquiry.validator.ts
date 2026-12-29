@@ -89,11 +89,11 @@ export const createInquiryBodySchema = z
         "Message contains unsupported control characters",
       )
       .refine(
-        (value) => value.length >= MIN_INQUIRY_MESSAGE_LENGTH,
+        (value) => [...value].length >= MIN_INQUIRY_MESSAGE_LENGTH,
         `Message must be at least ${MIN_INQUIRY_MESSAGE_LENGTH} characters`,
       )
       .refine(
-        (value) => value.length <= MAX_INQUIRY_MESSAGE_LENGTH,
+        (value) => [...value].length <= MAX_INQUIRY_MESSAGE_LENGTH,
         `Message must be at most ${MAX_INQUIRY_MESSAGE_LENGTH} characters`,
       ),
     locale: z.enum(INQUIRY_LOCALES).optional(),
