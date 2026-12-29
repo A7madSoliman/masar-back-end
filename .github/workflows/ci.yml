@@ -42,6 +42,7 @@ jobs:
       JWT_SECRET: ci-only-masar-jwt-secret-key-never-used-in-production
       JWT_EXPIRES_IN: 7d
       COOKIE_NAME: masar_session
+      EMAIL_PROVIDER: console
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

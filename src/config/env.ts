@@ -3,6 +3,10 @@ import net from "node:net";
 import path from "node:path";
 import { z } from "zod";
 import { parseDurationToMs } from "../utils/duration.js";
+import {
+  hasHeaderControlChars,
+  isValidEmailFrom,
+} from "../utils/email-sanitize.js";
 
 const isTestRuntime =
   process.env.NODE_ENV === "test" || Boolean(process.env.VITEST);
@@ -25,6 +29,55 @@ const PLACEHOLDER_JWT_SECRETS = new Set([
   "replace-with-at-least-32-random-characters-in-your-env",
   "ci-only-masar-jwt-secret-key-never-used-in-production",
 ]);
+
+const PLACEHOLDER_SMTP_PASSWORDS = new Set([
+  "replace-with-smtp-password",
+  "smtp-password",
+  "changeme",
+  "password",
+  "password123",
+]);
+
+const DEFAULT_EMAIL_FROM = "MASAR <no-reply@masar.local>";
+const DEFAULT_INQUIRY_NOTIFY_EMAIL = "concierge@masar.local";
+
+function emptyStringToUndefined(value: unknown): unknown {
+  return typeof value === "string" && value.trim() === "" ? undefined : value;
+}
+
+const optionalTrimmedString = z.preprocess(
+  emptyStringToUndefined,
+  z
+    .string()
+    .trim()
+    .min(1)
+    .refine(
+      (value) => !hasHeaderControlChars(value),
+      "Value cannot contain control characters",
+    )
+    .optional(),
+);
+
+const optionalBooleanString = z.preprocess(
+  emptyStringToUndefined,
+  z
+    .union([z.boolean(), z.enum(["true", "false"])])
+    .transform((value) =>
+      typeof value === "boolean" ? value : value === "true",
+    )
+    .optional(),
+);
+
+const optionalNormalizedEmail = z.preprocess(
+  emptyStringToUndefined,
+  z
+    .string()
+    .trim()
+    .toLowerCase()
+    .max(254)
+    .pipe(z.email("Must be a valid email address"))
+    .optional(),
+);
 
 const MAX_TRUST_PROXY_HOPS = 10;
 
@@ -241,12 +294,109 @@ export const envSchema = z
     ),
     TRUST_PROXY: trustProxySchema,
     GOOGLE_CLIENT_ID: z.preprocess(
-      (value) =>
-        typeof value === "string" && value.trim() === "" ? undefined : value,
+      emptyStringToUndefined,
       z.string().trim().min(1).optional(),
     ),
+    EMAIL_PROVIDER: z.preprocess(
+      emptyStringToUndefined,
+      z.enum(["console", "smtp"]).default("console"),
+    ),
+    SMTP_HOST: optionalTrimmedString,
+    SMTP_PORT: z.preprocess(
+      emptyStringToUndefined,
+      z.coerce.number().int().min(1).max(65535).default(587),
+    ),
+    SMTP_SECURE: optionalBooleanString,
+    SMTP_USER: optionalTrimmedString,
+    SMTP_PASS: z.preprocess(
+      (value) =>
+        typeof value === "string" && value.trim() === "" ? undefined : value,
+      z
+        .string()
+        .min(1)
+        .refine(
+          (value) => !hasHeaderControlChars(value),
+          "SMTP_PASS cannot contain control characters",
+        )
+        .optional(),
+    ),
+    SMTP_TIMEOUT_MS: z.preprocess(
+      emptyStringToUndefined,
+      z.coerce.number().int().min(1000).max(60000).default(10000),
+    ),
+    EMAIL_FROM: z.preprocess(
+      emptyStringToUndefined,
+      z
+        .string()
+        .trim()
+        .refine(
+          isValidEmailFrom,
+          'EMAIL_FROM must be a valid email or "Display Name <email@domain>"',
+        )
+        .optional(),
+    ),
+    INQUIRY_NOTIFY_EMAIL: optionalNormalizedEmail,
+    INQUIRY_CORPORATE_EMAIL: optionalNormalizedEmail,
   })
   .superRefine((data, ctx) => {
+    if (data.EMAIL_PROVIDER === "smtp") {
+      if (!data.SMTP_HOST) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["SMTP_HOST"],
+          message: "SMTP_HOST is required when EMAIL_PROVIDER is smtp",
+        });
+      }
+
+      if (!data.EMAIL_FROM) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["EMAIL_FROM"],
+          message: "EMAIL_FROM is required when EMAIL_PROVIDER is smtp",
+        });
+      }
+
+      if (!data.INQUIRY_NOTIFY_EMAIL) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["INQUIRY_NOTIFY_EMAIL"],
+          message:
+            "INQUIRY_NOTIFY_EMAIL is required when EMAIL_PROVIDER is smtp",
+        });
+      }
+
+      const hasUser = Boolean(data.SMTP_USER);
+      const hasPass = Boolean(data.SMTP_PASS);
+      if (hasUser !== hasPass) {
+        ctx.addIssue({
+          code: "custom",
+          path: [hasUser ? "SMTP_PASS" : "SMTP_USER"],
+          message: "SMTP_USER and SMTP_PASS must be configured together",
+        });
+      }
+
+      if (data.NODE_ENV === "production") {
+        if (!hasUser || !hasPass) {
+          ctx.addIssue({
+            code: "custom",
+            path: [!hasUser ? "SMTP_USER" : "SMTP_PASS"],
+            message:
+              "SMTP_USER and SMTP_PASS are required in production when EMAIL_PROVIDER is smtp",
+          });
+        } else if (
+          data.SMTP_PASS &&
+          isWeakOrPlaceholderSecret(data.SMTP_PASS, PLACEHOLDER_SMTP_PASSWORDS)
+        ) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["SMTP_PASS"],
+            message:
+              "SMTP_PASS cannot be a placeholder or low-entropy value in production",
+          });
+        }
+      }
+    }
+
     if (data.NODE_ENV === "production") {
       if (isWeakOrPlaceholderSecret(data.JWT_SECRET, PLACEHOLDER_JWT_SECRETS)) {
         ctx.addIssue({
@@ -287,6 +437,10 @@ export const envSchema = z
   .transform((data) => ({
     ...data,
     OTP_PEPPER: data.OTP_PEPPER ?? DEV_TEST_DEFAULT_OTP_PEPPER,
+    SMTP_SECURE: data.SMTP_SECURE ?? data.SMTP_PORT === 465,
+    EMAIL_FROM: data.EMAIL_FROM ?? DEFAULT_EMAIL_FROM,
+    INQUIRY_NOTIFY_EMAIL:
+      data.INQUIRY_NOTIFY_EMAIL ?? DEFAULT_INQUIRY_NOTIFY_EMAIL,
   }));
 
 export type Env = z.infer<typeof envSchema>;
