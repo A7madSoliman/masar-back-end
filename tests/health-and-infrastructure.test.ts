@@ -40,15 +40,17 @@ afterAll(async () => {
 });
 
 describe("BE-001 Core Express & PostgreSQL Infrastructure", () => {
-  it("GET /health returns 200 JSend success with connected database", async () => {
-    const res = await request(testApp).get("/health");
+  it("GET /health and GET /ready return 200 JSend success with connected database", async () => {
+    for (const path of ["/health", "/ready"]) {
+      const res = await request(testApp).get(path);
 
-    expect(res.status).toBe(200);
-    expect(res.body.status).toBe("success");
-    expect(res.body.data.status).toBe("ok");
-    expect(res.body.data.database).toBe("connected");
-    expect(typeof res.body.data.uptimeSeconds).toBe("number");
-    expect(typeof res.body.data.timestamp).toBe("string");
+      expect(res.status).toBe(200);
+      expect(res.body.status).toBe("success");
+      expect(res.body.data.status).toBe("ok");
+      expect(res.body.data.database).toBe("connected");
+      expect(typeof res.body.data.uptimeSeconds).toBe("number");
+      expect(typeof res.body.data.timestamp).toBe("string");
+    }
   });
 
   it("returns 404 JSend fail for unknown routes", async () => {
@@ -206,7 +208,9 @@ describe("BE-001 Core Express & PostgreSQL Infrastructure", () => {
     });
 
     for (let i = 0; i < 5; i += 1) {
-      const healthRes = await request(rateLimitedApp).get("/health");
+      const healthRes = await request(rateLimitedApp).get(
+        i % 2 === 0 ? "/health" : "/ready",
+      );
       expect(healthRes.status).toBe(200);
       expect(healthRes.body.data.status).toBe("ok");
     }
@@ -239,13 +243,18 @@ describe("BE-001 Core Express & PostgreSQL Infrastructure", () => {
     });
 
     for (let i = 0; i < 3; i += 1) {
-      expect((await request(dedicatedHealthApp).get("/health")).status).toBe(
-        200,
-      );
+      expect(
+        (await request(dedicatedHealthApp).get(i === 1 ? "/ready" : "/health"))
+          .status,
+      ).toBe(200);
     }
     const healthThrottled = await request(dedicatedHealthApp).get("/health");
     expect(healthThrottled.status).toBe(429);
     expect(healthThrottled.body.data.code).toBe("RATE_LIMIT_EXCEEDED");
+
+    const readyThrottled = await request(dedicatedHealthApp).get("/ready");
+    expect(readyThrottled.status).toBe(429);
+    expect(readyThrottled.body.data.code).toBe("RATE_LIMIT_EXCEEDED");
 
     // Non-health traffic remains unaffected by the dedicated /health ceiling.
     expect((await request(dedicatedHealthApp).get("/__test/ping")).status).toBe(
@@ -257,16 +266,19 @@ describe("BE-001 Core Express & PostgreSQL Infrastructure", () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     const querySpy = vi
       .spyOn(prisma, "$queryRaw")
-      .mockRejectedValueOnce(new Error("Simulated DB failure"));
+      .mockRejectedValueOnce(new Error("Simulated DB failure"))
+      .mockRejectedValueOnce(new Error("Simulated DB failure on /ready"));
 
     try {
-      const res = await request(prodApp).get("/health");
-      expect(res.status).toBe(503);
-      expect(res.body).toEqual({
-        status: "error",
-        message: "Database connectivity check failed",
-        code: "DATABASE_UNAVAILABLE",
-      });
+      for (const path of ["/health", "/ready"]) {
+        const res = await request(prodApp).get(path);
+        expect(res.status).toBe(503);
+        expect(res.body).toEqual({
+          status: "error",
+          message: "Database connectivity check failed",
+          code: "DATABASE_UNAVAILABLE",
+        });
+      }
     } finally {
       querySpy.mockRestore();
       errorSpy.mockRestore();
