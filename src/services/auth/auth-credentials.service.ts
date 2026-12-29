@@ -1,0 +1,185 @@
+import type { Env } from "../../config/env.js";
+import { prisma } from "../../config/prisma.js";
+import { AppError } from "../../utils/app-error.js";
+import {
+  generateOtpCode,
+  hashOtpCode,
+  hashPassword,
+  verifyPassword,
+} from "../../utils/crypto.js";
+import { signAuthToken } from "../../utils/jwt.js";
+import type { LoginBody, SignupBody } from "../../validators/auth.validator.js";
+import type { OtpDispatcher } from "../notification.service.js";
+import {
+  createInvalidCredentialsError,
+  getSafeUserWithMemberships,
+  isPrismaUniqueConstraintError,
+  OTP_TTL_MS,
+} from "./auth-shared.js";
+import type { AuthSessionResult, SafeUserDto } from "./auth-shared.js";
+
+export interface AuthCredentialsActionsOptions {
+  nodeEnv: Env["NODE_ENV"];
+  jwtSecret: string;
+  jwtExpiresIn: string;
+  otpPepper: string;
+  otpDispatcher: OtpDispatcher;
+}
+
+export function createAuthCredentialsActions(
+  options: AuthCredentialsActionsOptions,
+) {
+  const { nodeEnv, jwtSecret, jwtExpiresIn, otpPepper, otpDispatcher } =
+    options;
+
+  async function signup(input: SignupBody): Promise<AuthSessionResult> {
+    // Documented product UX tradeoff: returning 409 EMAIL_ALREADY_EXISTS is retained
+    // for FE-INT-01 signup guidance and mitigated by IP + per-email rate limiting.
+    const existing = await prisma.user.findUnique({
+      where: { email: input.email },
+      select: { id: true },
+    });
+
+    if (existing) {
+      throw new AppError({
+        statusCode: 409,
+        code: "EMAIL_ALREADY_EXISTS",
+        message: "An account with this email already exists",
+      });
+    }
+
+    const passwordHash = await hashPassword(input.password, nodeEnv);
+    const otpCode = generateOtpCode();
+    const tokenHash = hashOtpCode({
+      purpose: "email_verification",
+      email: input.email,
+      code: otpCode,
+      pepper: otpPepper,
+    });
+    const expiresAt = new Date(Date.now() + OTP_TTL_MS);
+
+    let createdUser: { id: string; email: string; tokenVersion: number };
+    try {
+      createdUser = await prisma.$transaction(async (tx) => {
+        const user = await tx.user.create({
+          data: {
+            fullName: input.fullName,
+            email: input.email,
+            phone: input.phone ?? null,
+            passwordHash,
+          },
+          select: {
+            id: true,
+            email: true,
+            tokenVersion: true,
+          },
+        });
+
+        await tx.verificationToken.create({
+          data: {
+            userId: user.id,
+            email: user.email,
+            purpose: "email_verification",
+            tokenHash,
+            expiresAt,
+          },
+        });
+
+        return user;
+      });
+    } catch (err) {
+      if (isPrismaUniqueConstraintError(err)) {
+        throw new AppError({
+          statusCode: 409,
+          code: "EMAIL_ALREADY_EXISTS",
+          message: "An account with this email already exists",
+        });
+      }
+      throw err;
+    }
+
+    await otpDispatcher({
+      email: createdUser.email,
+      purpose: "email_verification",
+      code: otpCode,
+      expiresAt,
+    });
+
+    const userDto = await getSafeUserWithMemberships(createdUser.id);
+    if (!userDto) {
+      throw new AppError({
+        statusCode: 500,
+        jsendStatus: "error",
+        code: "USER_LOAD_FAILED",
+        message: "Failed to load created user account",
+      });
+    }
+
+    const token = signAuthToken(
+      { sub: createdUser.id, tokenVersion: createdUser.tokenVersion },
+      { secret: jwtSecret, expiresIn: jwtExpiresIn },
+    );
+
+    return { token, user: userDto };
+  }
+
+  async function login(input: LoginBody): Promise<AuthSessionResult> {
+    const user = await prisma.user.findUnique({
+      where: { email: input.email },
+      select: {
+        id: true,
+        email: true,
+        passwordHash: true,
+        tokenVersion: true,
+      },
+    });
+
+    const passwordValid = await verifyPassword(
+      input.password,
+      user?.passwordHash,
+      nodeEnv,
+    );
+
+    if (!user || !passwordValid) {
+      throw createInvalidCredentialsError();
+    }
+
+    const userDto = await getSafeUserWithMemberships(user.id);
+    if (!userDto) {
+      throw createInvalidCredentialsError();
+    }
+
+    const token = signAuthToken(
+      { sub: user.id, tokenVersion: user.tokenVersion },
+      { secret: jwtSecret, expiresIn: jwtExpiresIn },
+    );
+
+    return { token, user: userDto };
+  }
+
+  async function logout(userId: string): Promise<void> {
+    await prisma.user.updateMany({
+      where: { id: userId },
+      data: { tokenVersion: { increment: 1 } },
+    });
+  }
+
+  async function getMe(userId: string): Promise<{ user: SafeUserDto }> {
+    const userDto = await getSafeUserWithMemberships(userId);
+    if (!userDto) {
+      throw new AppError({
+        statusCode: 401,
+        code: "UNAUTHORIZED",
+        message: "Authentication required",
+      });
+    }
+    return { user: userDto };
+  }
+
+  return {
+    signup,
+    login,
+    logout,
+    getMe,
+  };
+}
