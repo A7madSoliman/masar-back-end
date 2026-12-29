@@ -7,15 +7,21 @@ export const normalizedEmailSchema = z
   .max(254, "Email address is too long")
   .pipe(z.email("Please enter a valid email address"));
 
+export const fullNameSchema = z
+  .string()
+  .trim()
+  .min(3, "Full name must be at least 3 characters")
+  .max(80, "Full name must be at most 80 characters");
+
 export const phoneSchema = z
   .string()
   .trim()
-  .min(6, "Please enter a valid phone number")
+  .min(8, "Please enter a valid phone number")
   .max(32, "Phone number is too long")
   .refine(
     (value) =>
       /^\+?[0-9 ()-]+$/.test(value) &&
-      /^\d{6,15}$/.test(value.replace(/\D/g, "")),
+      /^\d{8,15}$/.test(value.replace(/\D/g, "")),
     "Please enter a valid phone number",
   );
 
@@ -28,8 +34,8 @@ export function isWithinBcryptByteLimit(value: string): boolean {
 export const strongPasswordSchema = z
   .string()
   .min(8, "Password must be at least 8 characters")
-  .max(72, "Password must be at most 72 characters")
-  .refine(isWithinBcryptByteLimit, "Password must be at most 72 bytes")
+  .max(72, "Password is too long")
+  .refine(isWithinBcryptByteLimit, "Password is too long")
   .refine(
     (value) =>
       value.trim().length >= 8 && /[A-Za-z]/.test(value) && /\d/.test(value),
@@ -42,11 +48,7 @@ export const otpCodeSchema = z
   .regex(/^\d{6}$/, "Verification code must be 6 digits");
 
 export const signupBodySchema = z.object({
-  fullName: z
-    .string()
-    .trim()
-    .min(2, "Full name must be at least 2 characters")
-    .max(120, "Full name is too long"),
+  fullName: fullNameSchema,
   email: normalizedEmailSchema,
   phone: phoneSchema.optional(),
   password: strongPasswordSchema,
