@@ -2,7 +2,7 @@
   "info": {
     "_postman_id": "a6f7c2b1-8b4d-4e92-9f41-10e8b3d6c401",
     "name": "MASAR Backend API (v1.0)",
-    "description": "Complete REST API collection for the MASAR (مَسَار) private chauffeur and executive mobility backend.\n\n### Cookie Jar & Session Auth\n- Authentication uses an `HttpOnly` JWT cookie (`masar_session`, `SameSite=Lax`, `Path=/`, `Secure` in production).\n- Postman automatically stores and attaches cookies per host via its built-in Cookie Jar. Sign in via `02. Auth -> Login` (or `Signup`), and all authenticated requests to `{{baseUrl}}` will send `masar_session` automatically.\n- Signing out via `02. Auth -> Logout` increments `token_version` server-side and clears the cookie.\n\n### Environment Setup\n- Import `masar-local.postman_environment.json` for local development or `masar-production.postman_environment.json` for production.\n- For local development with seeded accounts (`pnpm db:seed`), set `seedPassword` in your active Postman environment to the value of `SEED_DEV_PASSWORD`.\n- OTP codes (`verify-email`, `forgot-password`) and corporate invitation tokens are logged to the backend console when `EMAIL_PROVIDER=console`, or delivered to Mailpit/SMTP when `EMAIL_PROVIDER=smtp`.\n\n### Auto-Captured Variables\n- `organizationId` is captured from `Login`, `Get Current User (Me)`, and `Corporate Overview`.\n- `holdId` (and `guestHoldToken` for guest holds) is captured from `Create Booking Hold`.\n- `idempotencyKey` is auto-generated in the pre-request script of `Execute Prepaid Payment`.\n- `bookingReference` and `receiptReference` are captured from `Execute Prepaid Payment`.\n- `memberId` is captured from `Invite Corporate Member`.\n- `inquiryReference` is captured from `Submit Public Inquiry` requests.",
+    "description": "Complete REST API collection for the MASAR (مَسَار) private chauffeur and executive mobility backend.\n\n### Cookie Jar & Session Auth\n- Authentication uses an `HttpOnly` JWT cookie (`masar_session`, `SameSite=Lax`, `Path=/`, `Secure` in production).\n- Postman automatically stores and attaches cookies per host via its built-in Cookie Jar. Sign in via `02. Auth -> Login` (or `Signup`), and all authenticated requests to `{{baseUrl}}` will send `masar_session` automatically.\n- Signing out via `02. Auth -> Logout` increments `token_version` server-side and clears the cookie.\n\n### Environment Setup\n- Import `masar-local.postman_environment.json` for local development or `masar-production.postman_environment.json` for production.\n- For local development with seeded accounts (`pnpm db:seed`), set `seedPassword` in your active Postman environment to the value of `SEED_DEV_PASSWORD`.\n- `EMAIL_PROVIDER=console` is a safe non-network dry run that logs only redacted dispatch metadata (`toDomain`, `subject`, `hasReplyTo`) and **never** logs OTP codes, raw invite tokens, credentials, or message bodies. To read OTP codes (`verify-email`, `forgot-password`) or corporate invitation links locally, run Mailpit with `EMAIL_PROVIDER=smtp`.\n\n### Auto-Captured Variables\n- `organizationId` is captured from `Login`, `Get Current User (Me)`, and `Corporate Overview`.\n- `holdId` (and `guestHoldToken` for guest holds) is captured from `Create Booking Hold`.\n- `idempotencyKey` is auto-generated in the pre-request script of `Execute Prepaid Payment`.\n- `personalBookingReference` and `personalReceiptReference` are captured from `Execute Prepaid Payment` (for personal checkouts), `List Personal Bookings`, and `List Individual Receipts`.\n- `corporateTripReference` is pre-populated in the local environment for Nukhba's seeded trip and populated from `List Corporate Trips` when empty (or from `Execute Prepaid Payment` for corporate checkouts).\n- `memberId` is captured from `Invite Corporate Member`.\n- `inquiryReference` is captured from `Submit Public Inquiry` requests.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "variable": [
@@ -22,12 +22,17 @@
       "type": "string"
     },
     {
-      "key": "bookingReference",
+      "key": "personalBookingReference",
       "value": "",
       "type": "string"
     },
     {
-      "key": "receiptReference",
+      "key": "personalReceiptReference",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "corporateTripReference",
       "value": "",
       "type": "string"
     },
@@ -531,13 +536,19 @@
                 "exec": [
                   "if (pm.response.code >= 200 && pm.response.code < 300) {",
                   "  const body = pm.response.json();",
+                  "  const scope = body && body.data && body.data.trip ? body.data.trip.scope : 'personal';",
                   "  if (body && body.data && body.data.bookingReference) {",
-                  "    pm.collectionVariables.set('bookingReference', body.data.bookingReference);",
-                  "    pm.environment.set('bookingReference', body.data.bookingReference);",
+                  "    if (scope === 'corporate') {",
+                  "      pm.collectionVariables.set('corporateTripReference', body.data.bookingReference);",
+                  "      pm.environment.set('corporateTripReference', body.data.bookingReference);",
+                  "    } else {",
+                  "      pm.collectionVariables.set('personalBookingReference', body.data.bookingReference);",
+                  "      pm.environment.set('personalBookingReference', body.data.bookingReference);",
+                  "    }",
                   "  }",
-                  "  if (body && body.data && body.data.receipt && body.data.receipt.receiptReference) {",
-                  "    pm.collectionVariables.set('receiptReference', body.data.receipt.receiptReference);",
-                  "    pm.environment.set('receiptReference', body.data.receipt.receiptReference);",
+                  "  if (scope !== 'corporate' && body && body.data && body.data.receipt && body.data.receipt.receiptReference) {",
+                  "    pm.collectionVariables.set('personalReceiptReference', body.data.receipt.receiptReference);",
+                  "    pm.environment.set('personalReceiptReference', body.data.receipt.receiptReference);",
                   "  }",
                   "}"
                 ]
@@ -603,6 +614,28 @@
         },
         {
           "name": "List Personal Bookings",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code >= 200 && pm.response.code < 300) {",
+                  "  const body = pm.response.json();",
+                  "  const first = body && body.data && Array.isArray(body.data.bookings) && body.data.bookings[0] ? body.data.bookings[0] : null;",
+                  "  if (first && first.reference) {",
+                  "    pm.collectionVariables.set('personalBookingReference', first.reference);",
+                  "    pm.environment.set('personalBookingReference', first.reference);",
+                  "  }",
+                  "  if (first && first.receiptReference) {",
+                  "    pm.collectionVariables.set('personalReceiptReference', first.receiptReference);",
+                  "    pm.environment.set('personalReceiptReference', first.receiptReference);",
+                  "  }",
+                  "}"
+                ]
+              }
+            }
+          ],
           "request": {
             "method": "GET",
             "header": [],
@@ -634,7 +667,7 @@
                 }
               ]
             },
-            "description": "Paginated personal bookings list (max limit 50) supporting lifecycle status filtering, search, and sorting."
+            "description": "Paginated personal bookings list (max limit 50) supporting lifecycle status filtering, search, and sorting. Auto-captures `personalBookingReference` (and `personalReceiptReference` if present) from the first booking."
           },
           "response": []
         },
@@ -644,22 +677,40 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{baseUrl}}/api/v1/account/bookings/{{bookingReference}}",
+              "raw": "{{baseUrl}}/api/v1/account/bookings/{{personalBookingReference}}",
               "host": ["{{baseUrl}}"],
               "path": [
                 "api",
                 "v1",
                 "account",
                 "bookings",
-                "{{bookingReference}}"
+                "{{personalBookingReference}}"
               ]
             },
-            "description": "Returns detailed trip information and frozen prepaid receipt snapshot for a booking owned by the signed-in user."
+            "description": "Returns detailed trip information and frozen prepaid receipt snapshot for a personal booking owned by the signed-in user. Run `Execute Prepaid Payment` or `List Personal Bookings` first so `personalBookingReference` populates automatically."
           },
           "response": []
         },
         {
           "name": "List Individual Receipts",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code >= 200 && pm.response.code < 300) {",
+                  "  const body = pm.response.json();",
+                  "  const first = body && body.data && Array.isArray(body.data.receipts) && body.data.receipts[0] ? body.data.receipts[0] : null;",
+                  "  if (first && first.receiptReference) {",
+                  "    pm.collectionVariables.set('personalReceiptReference', first.receiptReference);",
+                  "    pm.environment.set('personalReceiptReference', first.receiptReference);",
+                  "  }",
+                  "}"
+                ]
+              }
+            }
+          ],
           "request": {
             "method": "GET",
             "header": [],
@@ -683,7 +734,7 @@
                 }
               ]
             },
-            "description": "Paginated list of individual prepaid receipts (`RCP-YYYYMM-NNNN`) for the signed-in user."
+            "description": "Paginated list of individual prepaid receipts (`RCP-YYYYMM-NNNN`) for the signed-in user. Auto-captures `personalReceiptReference` from the first receipt if present."
           },
           "response": []
         },
@@ -693,17 +744,17 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{baseUrl}}/api/v1/account/receipts/{{receiptReference}}",
+              "raw": "{{baseUrl}}/api/v1/account/receipts/{{personalReceiptReference}}",
               "host": ["{{baseUrl}}"],
               "path": [
                 "api",
                 "v1",
                 "account",
                 "receipts",
-                "{{receiptReference}}"
+                "{{personalReceiptReference}}"
               ]
             },
-            "description": "Retrieves a single prepaid receipt by `RCP-YYYYMM-NNNN` reference or UUID."
+            "description": "Retrieves a single personal prepaid receipt by `RCP-YYYYMM-NNNN` reference or UUID. Run `Execute Prepaid Payment` or `List Individual Receipts` first so `personalReceiptReference` populates automatically."
           },
           "response": []
         },
@@ -828,6 +879,25 @@
         },
         {
           "name": "List Corporate Trips",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code >= 200 && pm.response.code < 300) {",
+                  "  const existing = pm.environment.get('corporateTripReference') || pm.collectionVariables.get('corporateTripReference');",
+                  "  const body = pm.response.json();",
+                  "  const first = body && body.data && Array.isArray(body.data.trips) && body.data.trips[0] ? body.data.trips[0] : null;",
+                  "  if (!existing && first && first.reference) {",
+                  "    pm.collectionVariables.set('corporateTripReference', first.reference);",
+                  "    pm.environment.set('corporateTripReference', first.reference);",
+                  "  }",
+                  "}"
+                ]
+              }
+            }
+          ],
           "request": {
             "method": "GET",
             "header": [
@@ -868,7 +938,7 @@
                 }
               ]
             },
-            "description": "Paginated, role-scoped corporate trips list filtered by UTC booking month (`all` or `YYYY-MM`), lifecycle status, and search."
+            "description": "Paginated, role-scoped corporate trips list filtered by UTC booking month (`all` or `YYYY-MM`), lifecycle status, and search. Populates `corporateTripReference` from the first trip if currently empty."
           },
           "response": []
         },
@@ -883,14 +953,14 @@
               }
             ],
             "url": {
-              "raw": "{{baseUrl}}/api/v1/corporate/trips/{{bookingReference}}",
+              "raw": "{{baseUrl}}/api/v1/corporate/trips/{{corporateTripReference}}",
               "host": ["{{baseUrl}}"],
               "path": [
                 "api",
                 "v1",
                 "corporate",
                 "trips",
-                "{{bookingReference}}"
+                "{{corporateTripReference}}"
               ]
             },
             "description": "Returns detail for a corporate trip by `MSR-YYYYMMDD-NNNN` reference or UUID (tenant- and role-scoped)."

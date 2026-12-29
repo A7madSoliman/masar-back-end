@@ -164,7 +164,9 @@ describe("MASAR Postman collection & environment artifacts", () => {
       "seedPassword",
       "organizationId",
       "holdId",
-      "bookingReference",
+      "personalBookingReference",
+      "personalReceiptReference",
+      "corporateTripReference",
       "statementId",
       "memberId",
       "inviteToken",
@@ -176,15 +178,29 @@ describe("MASAR Postman collection & environment artifacts", () => {
       for (const key of requiredEnvKeys) {
         expect(byKey.has(key), `${envFile.name} missing ${key}`).toBe(true);
       }
+      expect(byKey.has("bookingReference")).toBe(false);
+      expect(byKey.has("receiptReference")).toBe(false);
       expect(byKey.get("seedPassword")?.value).toBe("");
       expect(byKey.get("inviteToken")?.value).toBe("");
       expect(byKey.get("otpCode")?.value).toBe("");
+      expect(byKey.get("personalBookingReference")?.value).toBe("");
+      expect(byKey.get("personalReceiptReference")?.value).toBe("");
     }
 
-    const localBaseUrl = localEnv.values.find(
-      (v) => v.key === "baseUrl",
-    )?.value;
-    const prodBaseUrl = prodEnv.values.find((v) => v.key === "baseUrl")?.value;
+    const localByKey = new Map(localEnv.values.map((v) => [v.key, v.value]));
+    expect(localByKey.get("corporateTripReference")).toBe("MSR-20261202-0001");
+    expect(localByKey.get("personalBookingReference")).not.toBe(
+      "MSR-20261202-0001",
+    );
+    expect(localByKey.get("personalReceiptReference")).not.toBe(
+      "RCP-202612-0001",
+    );
+
+    const prodByKey = new Map(prodEnv.values.map((v) => [v.key, v.value]));
+    expect(prodByKey.get("corporateTripReference")).toBe("");
+
+    const localBaseUrl = localByKey.get("baseUrl");
+    const prodBaseUrl = prodByKey.get("baseUrl");
     expect(localBaseUrl).toBe("http://localhost:4000");
     expect(prodBaseUrl).toMatch(/^https:\/\//);
   });
@@ -322,5 +338,30 @@ describe("MASAR Postman collection & environment artifacts", () => {
       (e) => e.listen === "prerequest",
     );
     expect(prerequest?.script?.exec?.join("\n")).toContain("idempotencyKey");
+  });
+
+  it("separates personal and corporate reference variables across detail endpoints with zero cross-scope reuse", () => {
+    const personalBookingDetail = allRequests.find(
+      (item) => item.name === "Get Personal Booking Detail",
+    );
+    const personalReceiptDetail = allRequests.find(
+      (item) => item.name === "Get Individual Receipt Detail",
+    );
+    const corporateTripDetail = allRequests.find(
+      (item) => item.name === "Get Corporate Trip Detail",
+    );
+
+    expect(personalBookingDetail?.request.url.raw).toBe(
+      "{{baseUrl}}/api/v1/account/bookings/{{personalBookingReference}}",
+    );
+    expect(personalReceiptDetail?.request.url.raw).toBe(
+      "{{baseUrl}}/api/v1/account/receipts/{{personalReceiptReference}}",
+    );
+    expect(corporateTripDetail?.request.url.raw).toBe(
+      "{{baseUrl}}/api/v1/corporate/trips/{{corporateTripReference}}",
+    );
+
+    expect(collectionRaw).not.toContain("{{bookingReference}}");
+    expect(collectionRaw).not.toContain("{{receiptReference}}");
   });
 });

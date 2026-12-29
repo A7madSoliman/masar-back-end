@@ -43,9 +43,17 @@ The codebase follows strict layered modularity (`src/app.ts` → `routes/` → `
 ```bash
 pnpm install
 cp .env.example .env
+cp .env.test.example .env.test
 ```
 
-Update `.env` with your local `DATABASE_URL`, `JWT_SECRET`, `OTP_PEPPER`, and (optionally) `SEED_DEV_PASSWORD`. See [`.env.example`](.env.example) for all variables and validation rules.
+On Windows PowerShell:
+
+```powershell
+Copy-Item .env.example .env
+Copy-Item .env.test.example .env.test
+```
+
+Update `.env` with your local `DATABASE_URL`, `JWT_SECRET`, `OTP_PEPPER`, and (optionally) `SEED_DEV_PASSWORD`. Keep `.env.test` pointing at your isolated `masar_test` database before running `pnpm test`. See [`.env.example`](.env.example) and [`.env.test.example`](.env.test.example) for all variables and validation rules.
 
 ### 2. Generate Client, Apply Migrations & Seed Data
 
@@ -83,7 +91,7 @@ pnpm audit --prod   # Production dependency vulnerability check
 
 ### 4. Local SMTP Testing with Mailpit (Optional)
 
-By default, `EMAIL_PROVIDER=console` logs OTP codes, corporate invite links, and inquiry notifications safely to stdout without making network calls. To preview rendered RTL/LTR HTML emails locally with [Mailpit](https://mailpit.axllent.org/):
+By default, `EMAIL_PROVIDER=console` acts as a safe non-network dry run that logs only redacted dispatch metadata (`toDomain`, `subject`, `hasReplyTo`) and **never** logs OTP codes, raw invitation tokens, credentials, or message bodies. Whenever you need to inspect rendered RTL/LTR HTML emails, read OTP codes, or open corporate invitation links locally, run [Mailpit](https://mailpit.axllent.org/) with `EMAIL_PROVIDER=smtp`:
 
 ```bash
 # Start Mailpit (SMTP on :1025, Web UI on http://localhost:8025)
@@ -119,7 +127,7 @@ Complete Postman v2.1.0 artifacts covering every live route are stored in [`docs
 3. For seeded local testing, set `seedPassword` in the environment to your local `SEED_DEV_PASSWORD`.
 4. Send `01. Health & Readiness -> Health Check` (`GET /health`) and `Readiness Probe` (`GET /ready`).
 5. Send `02. Auth -> Login`. Postman's Cookie Jar automatically stores and sends the `HttpOnly` `masar_session` cookie on all subsequent requests to `{{baseUrl}}`.
-6. Follow-up variables (`organizationId`, `holdId`, `guestHoldToken`, `bookingReference`, `receiptReference`, `memberId`, `inquiryReference`) are captured automatically on `2xx` responses, and `POST /api/v1/booking/payments` auto-generates a unique `Idempotency-Key` header in its pre-request script.
+6. Follow-up variables (`organizationId`, `holdId`, `guestHoldToken`, `personalBookingReference`, `personalReceiptReference`, `corporateTripReference`, `memberId`, `inquiryReference`) are captured automatically on `2xx` responses, and `POST /api/v1/booking/payments` auto-generates a unique `Idempotency-Key` header in its pre-request script.
 
 ---
 
