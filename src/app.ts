@@ -16,11 +16,13 @@ import { createAuthRouter } from "./routes/auth.routes.js";
 import { createBookingRouter } from "./routes/booking.routes.js";
 import { createCorporateRouter } from "./routes/corporate.routes.js";
 import { healthRouter } from "./routes/health.routes.js";
+import { createInquiryRouter } from "./routes/inquiry.routes.js";
 import type { GoogleIdTokenVerifier } from "./services/auth.service.js";
 import { createDefaultMailTransport } from "./services/mail/mail-transport.js";
 import type { MailTransport } from "./services/mail/mail-transport.js";
 import type {
   CorporateInviteDispatcher,
+  InquiryDispatcher,
   OtpDispatcher,
 } from "./services/notification.service.js";
 import type { PaymentGateway } from "./services/payment-gateway.service.js";
@@ -43,6 +45,8 @@ export interface CreateAppOptions {
     corporateInviteLimit?: number;
     corporateInviteAcceptLimit?: number;
     corporateInviteAcceptAccountLimit?: number;
+    inquiryLimit?: number;
+    inquiryEmailLimit?: number;
   };
   auth?: {
     cookieName?: string;
@@ -66,6 +70,12 @@ export interface CreateAppOptions {
     inviteTtlMs?: number;
     inviteResendCooldownMs?: number;
     inviteDispatcher?: CorporateInviteDispatcher;
+  };
+  inquiries?: {
+    now?: () => Date;
+    inquiryDispatcher?: InquiryDispatcher;
+    notifyEmail?: string;
+    corporateNotifyEmail?: string;
   };
   mail?: {
     transport?: MailTransport;
@@ -198,6 +208,24 @@ export function createApp(options: CreateAppOptions = {}): Express {
       inviteDispatcher: options.corporate?.inviteDispatcher,
       mailTransport,
       frontendOrigin: allowedOrigin,
+    }),
+  );
+
+  app.use(
+    "/api/v1/inquiries",
+    createInquiryRouter({
+      nodeEnv,
+      enableRateLimit: shouldEnableRateLimit,
+      rateLimitWindowMs: options.rateLimit?.windowMs,
+      inquiryLimit: options.rateLimit?.inquiryLimit,
+      inquiryEmailLimit: options.rateLimit?.inquiryEmailLimit,
+      cookieName: options.auth?.cookieName,
+      jwtSecret: options.auth?.jwtSecret,
+      now: options.inquiries?.now,
+      inquiryDispatcher: options.inquiries?.inquiryDispatcher,
+      mailTransport,
+      notifyEmail: options.inquiries?.notifyEmail,
+      corporateNotifyEmail: options.inquiries?.corporateNotifyEmail,
     }),
   );
 
