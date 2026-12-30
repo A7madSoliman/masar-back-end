@@ -141,3 +141,20 @@ Public read-only catalog endpoint returning active database-driven fixed mobilit
 - `404 PACKAGE_NOT_FOUND` — Requested `packageId` slug does not exist in `mobility_packages`.
 - `409 PACKAGE_INACTIVE` — Requested `packageId` exists in `mobility_packages` with `is_active = false`.
 - `400 VALIDATION_ERROR` — Malformed `packageId` slug (must match `/^[a-z0-9]+(?:-[a-z0-9]+)*$/`, 1–64 chars) or `packageId` supplied on an `hourly` booking.
+
+---
+
+## 6. Protected Portfolio Demo Guard (`BE-009`)
+
+Configured via optional comma-separated `PROTECTED_DEMO_EMAILS` (empty by default; normalized lowercase). When a request targets or acts as a listed email, the API applies minimal anti-abuse safeguards while leaving non-listed accounts completely unaffected:
+
+- **`403 DEMO_ACCOUNT_RESTRICTED`** (JSend `fail`):
+  - `POST /api/v1/account/change-password` — prevents shared password lockout.
+  - `PATCH /api/v1/account/profile` — prevents shared profile defacement.
+  - `POST /api/v1/auth/reset-password` and `POST /api/v1/auth/verify-email/resend` — blocks recovery/OTP abuse.
+  - `POST /api/v1/corporate/members/invite` and `POST /api/v1/corporate/members/:memberId/resend-invite` — prevents external SMTP spam and admin-takeover chains.
+  - `PATCH /api/v1/corporate/members/:memberId/role` and `POST /api/v1/corporate/members/:memberId/disable` when targeting a protected member — defense-in-depth alongside `LAST_ACTIVE_ADMIN`.
+- **Silent / Non-Disruptive Guards:**
+  - `POST /api/v1/auth/forgot-password` — returns the identical generic `200 OK` message immediately without creating a `verification_tokens` row or invoking SMTP.
+  - `POST /api/v1/auth/logout` — clears only the caller's `masar_session` cookie without incrementing `users.token_version`, so one portfolio visitor signing out never kicks out concurrent visitors.
+- **Unrestricted for Demo Visitors:** `POST /api/v1/auth/login`, all `GET` endpoints, simulated booking holds/checkouts/receipts, and managing non-protected synthetic members.

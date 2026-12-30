@@ -44,7 +44,9 @@ masar-back-end/
 ├── prisma/
 │   ├── schema.prisma     # PostgreSQL schema & enums
 │   ├── migrations/       # SQL migrations
-│   ├── seed-catalog.ts   # Production-safe fleet catalog seed (3 classes, 6 models)
+│   ├── seed-catalog.ts   # Production-safe fleet catalog seed (3 classes, 6 models, 6 packages)
+│   ├── seed-showcase.ts  # Opt-in production-safe portfolio showcase bootstrap & public-only reset
+│   ├── showcase-data.ts  # Disjoint showcase organizations, synthetic employees & relative UTC trip blueprints
 │   └── seed.ts           # Dev-only full demo seed (hard-refused in production)
 ├── tests/                # Vitest + Supertest integration & unit test suites
 ├── docs/                 # API, schema, roadmap, constitution & Postman collection
@@ -105,10 +107,12 @@ pnpm run db:migrate
 
 Choose the appropriate seed script:
 
-| Command                    | Safe in `NODE_ENV=production`?      | What It Writes                                                                                                                                                                                                                                                                              |
-| -------------------------- | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `pnpm run db:seed:catalog` | **Yes** (idempotent)                | Upserts the canonical 3 `vehicle_classes` (resets class defaults if modified), 6 `vehicle_models`, and insert-only bootstraps the 6 `mobility_packages` (`update: {}`, preserving live price, name, `imageUrl`, and `isActive` edits). Zero demo users, organizations, trips, or inquiries. |
-| `pnpm run db:seed`         | **No** (hard-refused in production) | Calls `seedCatalog` plus idempotent demo users (Nukhba Executive Group + Tarek El-Masry), memberships, paid trips, payments, and receipts. Requires a non-default `SEED_DEV_PASSWORD`.                                                                                                      |
+| Command                           | Safe in `NODE_ENV=production`?                                 | What It Writes                                                                                                                                                                                                                                                                              |
+| --------------------------------- | -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pnpm run db:seed:catalog`        | **Yes** (idempotent)                                           | Upserts the canonical 3 `vehicle_classes` (resets class defaults if modified), 6 `vehicle_models`, and insert-only bootstraps the 6 `mobility_packages` (`update: {}`, preserving live price, name, `imageUrl`, and `isActive` edits). Zero demo users, organizations, trips, or inquiries. |
+| `pnpm run db:seed:showcase`       | **Opt-in** (`ALLOW_PRODUCTION_SHOWCASE_SEED=true`, direct URL) | Read-only catalog lookup + idempotently seeds the public portfolio showcase org (`Nile Horizon Group`, `demo@masar.test`) and (only when `OWNER_ADMIN_EMAIL` is set) a strictly separate private showcase org. Allocates conflict-free `MSR-`/`RCP-` refs via `reference_counters`.         |
+| `pnpm run db:reset:showcase-demo` | **Opt-in** (`ALLOW_PRODUCTION_SHOWCASE_SEED=true`, direct URL) | Resets **only** rows scoped to the public showcase org (`Nile Horizon Group`) and `demo@masar.test`, increments demo `tokenVersion`, and re-seeds the public dataset. Ignores `OWNER_ADMIN_*`, never decrements `reference_counters`, and never mutates private or organic records.         |
+| `pnpm run db:seed`                | **No** (hard-refused in production)                            | Calls `seedCatalog` plus idempotent demo users (Nukhba Executive Group + Tarek El-Masry), memberships, paid trips, payments, and receipts. Requires a non-default `SEED_DEV_PASSWORD`.                                                                                                      |
 
 ```bash
 # Minimal production-parity fleet catalog only:
@@ -210,6 +214,7 @@ Set these variables in **Vercel → Project Settings → Environment Variables**
 | `EMAIL_FROM`              | When `smtp`       | Must match `"MASAR <email@domain>"` or a valid bare email address                                                      |
 | `INQUIRY_NOTIFY_EMAIL`    | When `smtp`       | General inquiry operations inbox (also used as fallback for corporate inquiries)                                       |
 | `INQUIRY_CORPORATE_EMAIL` | Optional          | Dedicated operations inbox for corporate inquiries                                                                     |
+| `PROTECTED_DEMO_EMAILS`   | Optional          | Comma-separated emails guarded against shared portfolio demo abuse (e.g. `demo@masar.test`); leave unset locally/CI    |
 
 - **Same-Origin Frontend Proxy:** Configure `masar-front-end` on Vercel with `NEXT_PUBLIC_API_BASE_URL=/` and server-only `BACKEND_INTERNAL_URL=https://masar-back-end.vercel.app` so `masar_session` (`HttpOnly; SameSite=Lax; Secure`) behaves as a first-party cookie across all browsers.
 - **v1.0 Portfolio Payment Mode:** `createSimulatedPaymentGateway` enables failure/cancellation overrides only outside production (`allowPaymentSimulation: !isProduction`). In production, simulated failure/cancellation overrides are disabled and real PSP integration is deferred post-`v1.0`.
