@@ -1,6 +1,6 @@
-import { app } from "../src/app.js";
-import { env } from "../src/config/env.js";
-import type {} from "../src/types/express.js";
+import console from "node:console";
+import { app } from "../dist/app.js";
+import { env } from "../dist/config/env.js";
 
 if (env.NODE_ENV === "production" && env.EMAIL_PROVIDER === "console") {
   console.warn(

@@ -26,7 +26,7 @@ The codebase uses a strict layered architecture with zero circular dependencies,
 ```text
 masar-back-end/
 ├── api/
-│   └── index.ts          # Vercel Serverless entrypoint (exports Express `app` as default, no `app.listen()`)
+│   └── index.mjs         # Vercel Serverless entrypoint (exports built `dist/app.js` as default, no `app.listen()`)
 ├── src/
 │   ├── app.ts            # Shared Express app factory (env validation, security, routes, error middleware)
 │   ├── server.ts         # Local HTTP server (`app.listen()` + graceful SIGINT/SIGTERM shutdown)
@@ -54,7 +54,7 @@ masar-back-end/
 ### Dual Entrypoint & Serverless Pool Reuse
 
 - **Local (`src/server.ts`):** Used by `pnpm dev` and `pnpm start` (`node dist/server.js`). Calls `app.listen(env.PORT)` and drains HTTP, SMTP, and Prisma pools on `SIGINT`/`SIGTERM` with a `10s` force-exit ceiling.
-- **Vercel (`api/index.ts` + `vercel.json`):** `vercel.json` rewrites `/(.*)` to `/api`, where `api/index.ts` imports and default-exports `app` from `../src/app.js` without calling `app.listen()`. All env validation, Helmet, CORS, rate limiting, and `/api/v1/*` routes run identically in both modes.
+- **Vercel (`api/index.mjs` + `vercel.json`):** `vercel.json` rewrites `/(.*)` to `/api`, where `api/index.mjs` imports and default-exports the pre-built `app` from `../dist/app.js` without calling `app.listen()` or triggering `@vercel/node` TypeScript re-compilation of `src/`. All env validation, Helmet, CORS, rate limiting, and `/api/v1/*` routes run identically in both modes.
 - **Prisma 7 Singleton (`src/config/prisma.ts`):** `pg.Pool` and `PrismaClient` (using `@prisma/adapter-pg`) are cached on `globalThis` so warm Vercel Serverless invocations and dev reloads reuse a single pool instead of opening new connections on every request.
 
 ### Implemented Modules (`BE-001` – `BE-007`)
@@ -170,7 +170,7 @@ Why each setting is required:
 
 - `--prod=false` ensures `prisma`, `typescript`, and `@types/*` devDependencies are installed during the Vercel build.
 - `pnpm run db:generate` creates the gitignored Prisma 7 client in `src/generated/prisma/` before `pnpm run build` (`tsc -p tsconfig.build.json`) runs. Because `prisma.config.ts` reads `env("DATABASE_URL")`, `DATABASE_URL` must be configured in Vercel's build environment.
-- Generating `public/robots.txt` with Output Directory `public` satisfies Vercel's static output check while `vercel.json` routes all API traffic (`/(.*)`) to the `api/index.ts` Serverless Function.
+- Generating `public/robots.txt` with Output Directory `public` satisfies Vercel's static output check while `vercel.json` routes all API traffic (`/(.*)`) to the `api/index.mjs` Serverless Function.
 
 ### 2. Why Migrations & Catalog Seeding Run Outside Vercel Preview Builds
 
