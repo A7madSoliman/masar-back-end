@@ -291,6 +291,8 @@ describe("BE-007 Mail Sanitization, MIME Transport & Templates", () => {
       expect(createSpy).toHaveBeenCalledTimes(1);
       expect(createSpy).toHaveBeenCalledWith(
         expect.objectContaining({
+          pool: false,
+          family: 4,
           host: "smtp.example.com",
           port: 587,
           secure: false,
@@ -298,6 +300,7 @@ describe("BE-007 Mail Sanitization, MIME Transport & Templates", () => {
           connectionTimeout: 12_000,
           greetingTimeout: 12_000,
           socketTimeout: 18_000,
+          dnsTimeout: 12_000,
           auth: { user: "smtp-user", pass: "SuperStrongSmtpSecret9876" },
         }),
       );
@@ -551,20 +554,48 @@ describe("BE-007 Mail Sanitization, MIME Transport & Templates", () => {
       expect(validSmtp.data.INQUIRY_CORPORATE_EMAIL).toBe("corp@masar.example");
     }
 
-    // Explicit SMTP_SECURE="false" parses to boolean false (not coerced truthy!)
-    const explicitInsecure = envSchema.safeParse({
+    // Explicit SMTP_SECURE="false" (and whitespace/case variants) parses to boolean false (not coerced truthy!)
+    for (const rawFalse of ["false", " FALSE ", "False"]) {
+      const explicitInsecure = envSchema.safeParse({
+        ...VALID_BASE_PROD_ENV,
+        NODE_ENV: "development",
+        EMAIL_PROVIDER: "smtp",
+        SMTP_HOST: "localhost",
+        SMTP_PORT: "465",
+        SMTP_SECURE: rawFalse,
+        EMAIL_FROM: "no-reply@masar.local",
+        INQUIRY_NOTIFY_EMAIL: "ops@masar.local",
+      });
+      expect(explicitInsecure.success).toBe(true);
+      if (explicitInsecure.success) {
+        expect(explicitInsecure.data.SMTP_SECURE).toBe(false);
+      }
+    }
+
+    // Explicit SMTP_SECURE="true" (trimmed/case-insensitive) overrides port 587 default; non-boolean strings fail
+    const explicitSecure = envSchema.safeParse({
       ...VALID_BASE_PROD_ENV,
       NODE_ENV: "development",
       EMAIL_PROVIDER: "smtp",
       SMTP_HOST: "localhost",
-      SMTP_PORT: "465",
-      SMTP_SECURE: "false",
+      SMTP_PORT: "587",
+      SMTP_SECURE: " TRUE ",
       EMAIL_FROM: "no-reply@masar.local",
       INQUIRY_NOTIFY_EMAIL: "ops@masar.local",
     });
-    expect(explicitInsecure.success).toBe(true);
-    if (explicitInsecure.success) {
-      expect(explicitInsecure.data.SMTP_SECURE).toBe(false);
+    expect(explicitSecure.success).toBe(true);
+    if (explicitSecure.success) {
+      expect(explicitSecure.data.SMTP_SECURE).toBe(true);
+    }
+
+    for (const badSecure of ["1", "0", "yes", "no"]) {
+      expect(
+        envSchema.safeParse({
+          ...VALID_BASE_PROD_ENV,
+          NODE_ENV: "development",
+          SMTP_SECURE: badSecure,
+        }).success,
+      ).toBe(false);
     }
 
     // Missing required SMTP vars when EMAIL_PROVIDER=smtp

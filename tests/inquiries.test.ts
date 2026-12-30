@@ -700,49 +700,137 @@ describe("BE-007 Contact Inquiries API & End-to-End Mail Wiring", () => {
     }
   });
 
-  it("returns 200 immediately on forgot-password without awaiting slow SMTP dispatch", async () => {
-    await prisma.user.create({
-      data: {
-        email: `timing-check${TEST_DOMAIN}`,
-        fullName: "Timing Check",
-        emailVerifiedAt: new Date(),
-      },
-    });
-
-    let dispatched = false;
-    let resolveDispatch!: () => void;
-    const dispatchDone = new Promise<void>((resolve) => {
-      resolveDispatch = resolve;
-    });
+  it("awaits slow SMTP dispatch before returning HTTP responses on forgot-password, signup, resend, and corporate invites", async () => {
+    const dispatches: Array<{ to: string; completed: boolean }> = [];
     const slowTransport: MailTransport = {
       provider: "smtp",
-      async send() {
-        await new Promise((resolve) => setTimeout(resolve, 250));
-        dispatched = true;
-        resolveDispatch();
-        return { messageId: "<slow-ok>", provider: "smtp" };
+      async send(message) {
+        const entry = { to: message.to, completed: false };
+        dispatches.push(entry);
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        entry.completed = true;
+        return { messageId: `<slow-${dispatches.length}>`, provider: "smtp" };
       },
       async close() {},
     };
 
-    const timingApp = createApp({
+    const awaitedApp = createApp({
       nodeEnv: "test",
       enableRateLimit: false,
+      frontendOrigin: "https://masar.example",
       mail: { transport: slowTransport },
+      auth: { otpResendCooldownMs: 0 },
+      corporate: { inviteResendCooldownMs: 0 },
+    });
+
+    // 1. Signup awaits email verification OTP dispatch before returning 201
+    const signupRes = await request(awaitedApp)
+      .post("/api/v1/auth/signup")
+      .send({
+        fullName: "Await Check",
+        email: `timing-check${TEST_DOMAIN}`,
+        password: "StrongPassword123",
+      });
+    expect(signupRes.status).toBe(201);
+    expect(dispatches).toHaveLength(1);
+    expect(dispatches[0]!.completed).toBe(true);
+    const cookie =
+      `${signupRes.headers["set-cookie"]}`.split(";")[0]?.trim() ?? "";
+
+    // 2. Resend email verification awaits OTP dispatch before returning 200
+    const resendVerifyRes = await request(awaitedApp)
+      .post("/api/v1/auth/verify-email/resend")
+      .set("Cookie", cookie);
+    expect(resendVerifyRes.status).toBe(200);
+    expect(dispatches).toHaveLength(2);
+    expect(dispatches[1]!.completed).toBe(true);
+
+    // 3. Forgot-password awaits password reset OTP dispatch before returning 200 (serverless safety)
+    const forgotRes = await request(awaitedApp)
+      .post("/api/v1/auth/forgot-password")
+      .send({ email: `timing-check${TEST_DOMAIN}` });
+    expect(forgotRes.status).toBe(200);
+    expect(dispatches).toHaveLength(3);
+    expect(dispatches[2]!.completed).toBe(true);
+
+    // 4. Corporate invite & resend-invite both await dispatch before returning
+    const org = await prisma.organization.create({
+      data: { name: "Await Corporate Org" },
+    });
+    const userId = signupRes.body.data.user.id as string;
+    await prisma.user.update({
+      where: { id: userId },
+      data: { emailVerifiedAt: new Date() },
+    });
+    await prisma.organizationMember.create({
+      data: {
+        organizationId: org.id,
+        userId,
+        invitedEmail: `timing-check${TEST_DOMAIN}`,
+        role: "admin",
+        status: "active",
+        joinedAt: new Date(),
+      },
+    });
+
+    const inviteRes = await request(awaitedApp)
+      .post("/api/v1/corporate/members/invite")
+      .set("Cookie", cookie)
+      .send({
+        email: `awaited-invite${TEST_DOMAIN}`,
+        role: "employee",
+        locale: "en",
+      });
+    expect(inviteRes.status).toBe(201);
+    expect(dispatches).toHaveLength(4);
+    expect(dispatches[3]!.completed).toBe(true);
+
+    const memberId = inviteRes.body.data.member.id as string;
+    const resendInviteRes = await request(awaitedApp)
+      .post(`/api/v1/corporate/members/${memberId}/resend-invite`)
+      .set("Cookie", cookie);
+    expect(resendInviteRes.status).toBe(200);
+    expect(dispatches).toHaveLength(5);
+    expect(dispatches[4]!.completed).toBe(true);
+
+    // 5. Forgot-password still returns generic 200 and logs redacted error when awaited dispatch fails
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    let failureAwaited = false;
+    const failingForgotApp = createApp({
+      nodeEnv: "test",
+      enableRateLimit: false,
+      mail: {
+        transport: {
+          provider: "smtp",
+          async send() {
+            await new Promise((resolve) => setTimeout(resolve, 60));
+            failureAwaited = true;
+            throw new Error("Connection timeout password=TopSecretSmtpPass");
+          },
+          async close() {},
+        },
+      },
       auth: { otpResendCooldownMs: 0 },
     });
 
-    const startedAt = performance.now();
-    const res = await request(timingApp)
-      .post("/api/v1/auth/forgot-password")
-      .send({ email: `timing-check${TEST_DOMAIN}` });
-    const elapsedMs = performance.now() - startedAt;
-
-    expect(res.status).toBe(200);
-    expect(elapsedMs).toBeLessThan(150);
-    expect(dispatched).toBe(false);
-
-    await dispatchDone;
-    expect(dispatched).toBe(true);
+    try {
+      const failedForgotRes = await request(failingForgotApp)
+        .post("/api/v1/auth/forgot-password")
+        .send({ email: `timing-check${TEST_DOMAIN}` });
+      expect(failedForgotRes.status).toBe(200);
+      expect(failedForgotRes.body).toEqual(forgotRes.body);
+      expect(failureAwaited).toBe(true);
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      const logged = JSON.stringify(errorSpy.mock.calls);
+      expect(logged).toContain("auth_otp_dispatch_failed");
+      expect(logged).toContain("password_reset");
+      expect(logged).not.toContain("TopSecretSmtpPass");
+    } finally {
+      errorSpy.mockRestore();
+      await prisma.organizationMember.deleteMany({
+        where: { organizationId: org.id },
+      });
+      await prisma.organization.delete({ where: { id: org.id } });
+    }
   });
 });

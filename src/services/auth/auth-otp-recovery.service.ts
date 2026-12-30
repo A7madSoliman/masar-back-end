@@ -367,9 +367,11 @@ export function createAuthOtpRecoveryActions(
     });
 
     if (dispatchPayload) {
-      // Fire-and-forget on the HTTP path so response latency never reveals account existence;
-      // dispatchOtp swallows and logs errors when throwOnError is false.
-      void dispatchOtp(
+      // Await mail dispatch before returning the HTTP response so serverless runtimes
+      // (e.g. Vercel) do not freeze the container mid-SMTP/TLS handshake.
+      // dispatchOtp catches and logs failures when throwOnError is false so the
+      // generic 200 anti-enumeration response is always preserved.
+      await dispatchOtp(
         { ...dispatchPayload, purpose: "password_reset", locale: opts?.locale },
         { throwOnError: false },
       );
