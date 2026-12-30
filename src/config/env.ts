@@ -60,7 +60,13 @@ const optionalTrimmedString = z.preprocess(
 );
 
 const optionalBooleanString = z.preprocess(
-  emptyStringToUndefined,
+  (value) => {
+    if (typeof value !== "string") {
+      return value;
+    }
+    const normalized = value.trim().toLowerCase();
+    return normalized === "" ? undefined : normalized;
+  },
   z
     .union([z.boolean(), z.enum(["true", "false"])])
     .transform((value) =>

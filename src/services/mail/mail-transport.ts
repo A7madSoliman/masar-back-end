@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import nodemailer from "nodemailer";
 import type { Transporter } from "nodemailer";
+import type SMTPTransport from "nodemailer/lib/smtp-transport/index.js";
 import type { Env } from "../../config/env.js";
 import {
   assertSafeEmailAddress,
@@ -196,12 +197,20 @@ export function createSmtpMailTransport(
       ? false
       : (config.requireTls ?? (config.nodeEnv === "production" || hasAuth));
 
-    transporter = nodemailer.createTransport({
+    const transportOptions: SMTPTransport.Options & {
+      pool: false;
+      family: 4;
+    } = {
+      // Serverless-safe defaults: never pool idle sockets across frozen invocations,
+      // prefer IPv4 to avoid Vercel/Gmail IPv6 stalls, and bound DNS + handshake timeouts.
+      pool: false,
+      family: 4,
       host: config.host,
       port: config.port,
       secure: config.secure,
       requireTLS,
       ...timeouts,
+      dnsTimeout: timeouts.connectionTimeout,
       ...(hasAuth
         ? {
             auth: {
@@ -213,7 +222,9 @@ export function createSmtpMailTransport(
       tls: {
         rejectUnauthorized: config.rejectUnauthorized ?? true,
       },
-    });
+    };
+
+    transporter = nodemailer.createTransport(transportOptions);
 
     return transporter;
   }
