@@ -27,15 +27,23 @@ export interface AccountServiceOptions {
   nodeEnv?: Env["NODE_ENV"];
   jwtSecret?: string;
   jwtExpiresIn?: string;
+  protectedDemoEmails?: ReadonlySet<string>;
 }
 
 export function createAccountService(options: AccountServiceOptions = {}) {
   const nodeEnv = options.nodeEnv ?? env.NODE_ENV;
   const jwtSecret = options.jwtSecret ?? env.JWT_SECRET;
   const jwtExpiresIn = options.jwtExpiresIn ?? env.JWT_EXPIRES_IN;
+  const protectedDemoEmails =
+    options.protectedDemoEmails ?? env.PROTECTED_DEMO_EMAILS;
 
   return {
-    ...createAccountProfileActions({ nodeEnv, jwtSecret, jwtExpiresIn }),
+    ...createAccountProfileActions({
+      nodeEnv,
+      jwtSecret,
+      jwtExpiresIn,
+      protectedDemoEmails,
+    }),
     ...createAccountBookingsReceiptsActions(),
   };
 }

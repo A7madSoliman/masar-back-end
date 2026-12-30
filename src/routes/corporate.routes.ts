@@ -48,6 +48,7 @@ export interface CorporateRouterOptions {
   corporateInviteLimit?: number;
   corporateInviteAcceptLimit?: number;
   corporateInviteAcceptAccountLimit?: number;
+  protectedDemoEmails?: ReadonlySet<string>;
 }
 
 export function createCorporateRouter(
@@ -62,7 +63,9 @@ export function createCorporateRouter(
   const statementsService = createCorporateStatementsService({
     now: options.now,
   });
-  const membersService = createCorporateMembersService();
+  const membersService = createCorporateMembersService({
+    protectedDemoEmails: options.protectedDemoEmails,
+  });
   const invitesService = createCorporateInvitesService({
     nodeEnv,
     now: options.now,
@@ -72,6 +75,7 @@ export function createCorporateRouter(
     inviteDispatcher: options.inviteDispatcher,
     mailTransport: options.mailTransport,
     frontendOrigin: options.frontendOrigin,
+    protectedDemoEmails: options.protectedDemoEmails,
   });
 
   const controller = createCorporateController({

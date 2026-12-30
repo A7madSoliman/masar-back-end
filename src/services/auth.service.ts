@@ -38,6 +38,7 @@ export interface AuthServiceOptions {
   otpResendCooldownMs?: number;
   googleClientId?: string;
   verifyGoogleIdToken?: GoogleIdTokenVerifier;
+  protectedDemoEmails?: ReadonlySet<string>;
 }
 
 export function createAuthService(options: AuthServiceOptions = {}) {
@@ -53,6 +54,8 @@ export function createAuthService(options: AuthServiceOptions = {}) {
   const googleClientId = options.googleClientId ?? env.GOOGLE_CLIENT_ID;
   const verifyGoogleIdToken =
     options.verifyGoogleIdToken ?? defaultGoogleIdTokenVerifier;
+  const protectedDemoEmails =
+    options.protectedDemoEmails ?? env.PROTECTED_DEMO_EMAILS;
 
   return {
     ...createAuthCredentialsActions({
@@ -61,12 +64,14 @@ export function createAuthService(options: AuthServiceOptions = {}) {
       jwtExpiresIn,
       otpPepper,
       otpDispatcher,
+      protectedDemoEmails,
     }),
     ...createAuthOtpRecoveryActions({
       nodeEnv,
       otpPepper,
       otpDispatcher,
       otpResendCooldownMs,
+      protectedDemoEmails,
     }),
     ...createGoogleAuthAction({
       jwtSecret,

@@ -118,6 +118,7 @@ export function createCorporateController(options: CorporateControllerOptions) {
     );
     const result = await invitesService.inviteMember(ctx, user.id, body, {
       locale,
+      actorEmail: user.email,
     });
     res.status(201).json(jsendSuccess(result));
   };
@@ -131,7 +132,7 @@ export function createCorporateController(options: CorporateControllerOptions) {
       ctx,
       user.id,
       params.memberId,
-      { locale },
+      { locale, actorEmail: user.email },
     );
     res.status(200).json(jsendSuccess(result));
   };

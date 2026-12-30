@@ -1,6 +1,7 @@
 import type { Env } from "../../config/env.js";
 import { prisma } from "../../config/prisma.js";
 import { AppError } from "../../utils/app-error.js";
+import { isProtectedDemoEmail } from "../../utils/demo-account.js";
 import {
   generateOtpCode,
   hashOtpCode,
@@ -26,6 +27,7 @@ export interface AuthCredentialsActionsOptions {
   jwtExpiresIn: string;
   otpPepper: string;
   otpDispatcher: OtpDispatcher;
+  protectedDemoEmails?: ReadonlySet<string>;
 }
 
 export function createAuthCredentialsActions(
@@ -33,6 +35,7 @@ export function createAuthCredentialsActions(
 ) {
   const { nodeEnv, jwtSecret, jwtExpiresIn, otpPepper, otpDispatcher } =
     options;
+  const protectedDemoEmails = options.protectedDemoEmails ?? new Set<string>();
 
   async function signup(
     input: SignupBody,
@@ -173,6 +176,18 @@ export function createAuthCredentialsActions(
   }
 
   async function logout(userId: string): Promise<void> {
+    if (protectedDemoEmails.size > 0) {
+      const user = await prisma.user.findUnique({
+        where: { id: userId },
+        select: { email: true },
+      });
+      if (isProtectedDemoEmail(user?.email, protectedDemoEmails)) {
+        // Skip tokenVersion increment for shared demo accounts so one visitor
+        // signing out only clears their own cookie without kicking out others.
+        return;
+      }
+    }
+
     await prisma.user.updateMany({
       where: { id: userId },
       data: { tokenVersion: { increment: 1 } },

@@ -4,6 +4,10 @@ import type { Prisma } from "../../generated/prisma/client.js";
 import type { ActiveOrganizationMembershipDto } from "../../types/membership.js";
 import { AppError } from "../../utils/app-error.js";
 import { hashPassword, verifyPassword } from "../../utils/crypto.js";
+import {
+  createDemoAccountRestrictedError,
+  isProtectedDemoEmail,
+} from "../../utils/demo-account.js";
 import { signAuthToken } from "../../utils/jwt.js";
 import type {
   ChangePasswordBody,
@@ -40,6 +44,7 @@ export interface AccountProfileActionsOptions {
   nodeEnv: Env["NODE_ENV"];
   jwtSecret: string;
   jwtExpiresIn: string;
+  protectedDemoEmails?: ReadonlySet<string>;
 }
 
 const ACCOUNT_PROFILE_SELECT = {
@@ -145,6 +150,7 @@ export function createAccountProfileActions(
   options: AccountProfileActionsOptions,
 ) {
   const { nodeEnv, jwtSecret, jwtExpiresIn } = options;
+  const protectedDemoEmails = options.protectedDemoEmails ?? new Set<string>();
 
   async function getProfile(userId: string): Promise<{
     profile: AccountProfileDto;
@@ -175,6 +181,18 @@ export function createAccountProfileActions(
     userId: string,
     input: UpdateProfileBody,
   ): Promise<{ profile: AccountProfileDto }> {
+    if (protectedDemoEmails.size > 0) {
+      const existing = await prisma.user.findUnique({
+        where: { id: userId },
+        select: { email: true },
+      });
+      if (isProtectedDemoEmail(existing?.email, protectedDemoEmails)) {
+        throw createDemoAccountRestrictedError(
+          "Profile updates are disabled for the shared portfolio demo account",
+        );
+      }
+    }
+
     const data: Prisma.UserUpdateInput = {};
     if (input.fullName !== undefined) {
       data.fullName = input.fullName;
@@ -202,6 +220,7 @@ export function createAccountProfileActions(
       where: { id: userId },
       select: {
         id: true,
+        email: true,
         passwordHash: true,
         tokenVersion: true,
       },
@@ -213,6 +232,12 @@ export function createAccountProfileActions(
         code: "UNAUTHORIZED",
         message: "Authentication required",
       });
+    }
+
+    if (isProtectedDemoEmail(user.email, protectedDemoEmails)) {
+      throw createDemoAccountRestrictedError(
+        "Password changes are disabled for the shared portfolio demo account",
+      );
     }
 
     if (user.passwordHash === null) {

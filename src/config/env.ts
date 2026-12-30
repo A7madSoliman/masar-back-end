@@ -2,6 +2,7 @@ import dotenv from "dotenv";
 import net from "node:net";
 import path from "node:path";
 import { z } from "zod";
+import { parseProtectedDemoEmails } from "../utils/demo-account.js";
 import { parseDurationToMs } from "../utils/duration.js";
 import {
   hasHeaderControlChars,
@@ -213,6 +214,23 @@ const trustProxySchema = z
     }
   });
 
+const protectedDemoEmailsSchema = z
+  .preprocess(emptyStringToUndefined, z.string().optional())
+  .transform((value, ctx): ReadonlySet<string> => {
+    try {
+      return parseProtectedDemoEmails(value);
+    } catch (error) {
+      ctx.addIssue({
+        code: "custom",
+        message:
+          error instanceof Error
+            ? error.message
+            : "Invalid PROTECTED_DEMO_EMAILS configuration",
+      });
+      return z.NEVER;
+    }
+  });
+
 export const envSchema = z
   .object({
     NODE_ENV: z
@@ -337,6 +355,7 @@ export const envSchema = z
     ),
     INQUIRY_NOTIFY_EMAIL: optionalNormalizedEmail,
     INQUIRY_CORPORATE_EMAIL: optionalNormalizedEmail,
+    PROTECTED_DEMO_EMAILS: protectedDemoEmailsSchema,
   })
   .superRefine((data, ctx) => {
     if (data.EMAIL_PROVIDER === "smtp") {
