@@ -1,7 +1,10 @@
-import type { RequestHandler } from "express";
+import type { Request, RequestHandler, Response } from "express";
 import { jsendFail } from "../utils/jsend.js";
 
-export const notFoundMiddleware: RequestHandler = (req, res) => {
+export const notFoundMiddleware: RequestHandler = (
+  req: Request,
+  res: Response,
+) => {
   res.status(404).json(
     jsendFail({
       code: "ROUTE_NOT_FOUND",

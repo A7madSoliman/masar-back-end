@@ -1,4 +1,9 @@
-import type { ErrorRequestHandler, Request } from "express";
+import type {
+  ErrorRequestHandler,
+  NextFunction,
+  Request,
+  Response,
+} from "express";
 import { z, ZodError } from "zod";
 import { env } from "../config/env.js";
 import { AppError } from "../utils/app-error.js";
@@ -144,7 +149,7 @@ export function createErrorMiddleware(
 ): ErrorRequestHandler {
   const { isProduction } = options;
 
-  return (err, req, res, _next) => {
+  return (err: unknown, req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof ZodError) {
       const flattened = z.flattenError(err);
       const hasFieldErrors = Object.keys(flattened.fieldErrors).length > 0;

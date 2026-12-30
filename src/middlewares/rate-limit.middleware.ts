@@ -1,5 +1,6 @@
-import type { Request, RequestHandler } from "express";
+import type { NextFunction, Request, RequestHandler, Response } from "express";
 import { ipKeyGenerator, rateLimit } from "express-rate-limit";
+import type {} from "../types/express.js";
 import { jsendFail } from "../utils/jsend.js";
 
 export interface RateLimiterOverrides {
@@ -55,7 +56,7 @@ export function createRateLimiter(
   options: CreateRateLimiterOptions,
 ): RequestHandler {
   if (!options.enabled) {
-    return (_req, _res, next) => next();
+    return (_req: Request, _res: Response, next: NextFunction) => next();
   }
 
   const message =
@@ -67,8 +68,8 @@ export function createRateLimiter(
     standardHeaders: "draft-8",
     legacyHeaders: false,
     // Explicit IPv6-safe IP keying (subnet /56 bucket via ipKeyGenerator).
-    keyGenerator: (req) => ipKeyGenerator(req.ip ?? ""),
-    handler: (_req, res) => {
+    keyGenerator: (req: Request) => ipKeyGenerator(req.ip ?? ""),
+    handler: (_req: Request, res: Response) => {
       res.status(429).json(
         jsendFail({
           code: "RATE_LIMIT_EXCEEDED",
@@ -83,7 +84,7 @@ export function createAccountRateLimiter(
   options: CreateAccountRateLimiterOptions,
 ): RequestHandler {
   if (!options.enabled) {
-    return (_req, _res, next) => next();
+    return (_req: Request, _res: Response, next: NextFunction) => next();
   }
 
   const message =
@@ -94,7 +95,7 @@ export function createAccountRateLimiter(
     limit: options.limit,
     standardHeaders: "draft-8",
     legacyHeaders: false,
-    keyGenerator: (req) => {
+    keyGenerator: (req: Request) => {
       const accountKey =
         options.keySource === "authUser"
           ? extractAuthenticatedUserKey(req)
@@ -104,7 +105,7 @@ export function createAccountRateLimiter(
       }
       return `ip:${options.scope}:${ipKeyGenerator(req.ip ?? "")}`;
     },
-    handler: (_req, res) => {
+    handler: (_req: Request, res: Response) => {
       res.status(429).json(
         jsendFail({
           code: "RATE_LIMIT_EXCEEDED",
