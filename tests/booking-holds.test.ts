@@ -5,10 +5,9 @@ import {
   DEFAULT_HOLD_TTL_MS,
   MAX_ACTIVE_HOLDS_PER_ACTOR,
 } from "../src/services/booking-checkout.service.js";
-import {
-  computeRouteFactorCents,
-  ON_DEMAND_PREMIUM_CENTS,
-} from "../src/services/pricing.service.js";
+import { computeRouteFactorCents } from "../src/services/pricing.service.js";
+
+const ON_DEMAND_PREMIUM_CENTS = 1500;
 import {
   BASE_NOW_MS,
   bookingClock,

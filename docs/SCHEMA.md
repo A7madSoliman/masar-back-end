@@ -129,22 +129,47 @@ Membership link between `organizations` and `users` (Single Identity), supportin
 
 Customer-selectable vehicle tiers. MASAR assigns physical vehicles internally; registration plates are never exposed.
 
-| Column              | Type          | Constraints / Notes                                                       |
-| ------------------- | ------------- | ------------------------------------------------------------------------- |
-| `id`                | `UUID`        | PK                                                                        |
-| `slug`              | `VARCHAR(40)` | `NOT NULL`, `UNIQUE` (`executive-sedan`, `luxury-sedan`, `executive-suv`) |
-| `name_en`           | `VARCHAR(80)` | `NOT NULL`                                                                |
-| `name_ar`           | `VARCHAR(80)` | `NOT NULL`                                                                |
-| `name_fr`           | `VARCHAR(80)` | `NOT NULL`                                                                |
-| `max_passengers`    | `INTEGER`     | `NOT NULL`, `CHECK (max_passengers > 0)`                                  |
-| `max_luggage`       | `INTEGER`     | `NOT NULL`, `CHECK (max_luggage >= 0)`                                    |
-| `base_fare_cents`   | `INTEGER`     | `NOT NULL`, `CHECK (base_fare_cents > 0)`                                 |
-| `hourly_rate_cents` | `INTEGER`     | `NOT NULL`, `CHECK (hourly_rate_cents > 0)`                               |
-| `currency`          | `CHAR(3)`     | `NOT NULL DEFAULT 'USD'`                                                  |
-| `is_active`         | `BOOLEAN`     | `NOT NULL DEFAULT true`                                                   |
-| `sort_order`        | `INTEGER`     | `NOT NULL DEFAULT 0`                                                      |
-| `created_at`        | `TIMESTAMPTZ` | `NOT NULL DEFAULT NOW()`                                                  |
-| `updated_at`        | `TIMESTAMPTZ` | `NOT NULL`                                                                |
+| Column                     | Type          | Constraints / Notes                                                       |
+| -------------------------- | ------------- | ------------------------------------------------------------------------- |
+| `id`                       | `UUID`        | PK                                                                        |
+| `slug`                     | `VARCHAR(40)` | `NOT NULL`, `UNIQUE` (`executive-sedan`, `luxury-sedan`, `executive-suv`) |
+| `name_en`                  | `VARCHAR(80)` | `NOT NULL`                                                                |
+| `name_ar`                  | `VARCHAR(80)` | `NOT NULL`                                                                |
+| `name_fr`                  | `VARCHAR(80)` | `NOT NULL`                                                                |
+| `max_passengers`           | `INTEGER`     | `NOT NULL`, `CHECK (max_passengers > 0)`                                  |
+| `max_luggage`              | `INTEGER`     | `NOT NULL`, `CHECK (max_luggage >= 0)`                                    |
+| `base_fare_cents`          | `INTEGER`     | `NOT NULL`, `CHECK (base_fare_cents > 0)`                                 |
+| `hourly_rate_cents`        | `INTEGER`     | `NOT NULL`, `CHECK (hourly_rate_cents > 0)`                               |
+| `package_supplement_cents` | `INTEGER`     | `NOT NULL DEFAULT 0`, `CHECK (package_supplement_cents >= 0)`             |
+| `on_demand_premium_cents`  | `INTEGER`     | `NOT NULL DEFAULT 1500`, `CHECK (on_demand_premium_cents >= 0)`           |
+| `currency`                 | `CHAR(3)`     | `NOT NULL DEFAULT 'USD'`                                                  |
+| `is_active`                | `BOOLEAN`     | `NOT NULL DEFAULT true`                                                   |
+| `sort_order`               | `INTEGER`     | `NOT NULL DEFAULT 0`                                                      |
+| `created_at`               | `TIMESTAMPTZ` | `NOT NULL DEFAULT NOW()`                                                  |
+| `updated_at`               | `TIMESTAMPTZ` | `NOT NULL`                                                                |
+
+---
+
+### 5b. `mobility_packages` (`BE-008`)
+
+Database-driven fixed-route mobility packages. `booking_holds.package_id` and `trips.package_id` remain scalar snapshot strings with **no foreign key** so historical bookings and receipts stay immutable when packages are repriced or deactivated.
+
+| Column            | Type           | Constraints / Notes                                                      |
+| ----------------- | -------------- | ------------------------------------------------------------------------ |
+| `id`              | `UUID`         | PK, `DEFAULT gen_random_uuid()`                                          |
+| `slug`            | `VARCHAR(64)`  | `NOT NULL`, `UNIQUE`, `CHECK (slug ~ '^[a-z0-9]+(-[a-z0-9]+)*$')`        |
+| `name_en`         | `VARCHAR(120)` | `NOT NULL`                                                               |
+| `name_ar`         | `VARCHAR(120)` | `NOT NULL`                                                               |
+| `name_fr`         | `VARCHAR(120)` | `NOT NULL`                                                               |
+| `base_fare_cents` | `INTEGER`      | `NOT NULL`, `CHECK (base_fare_cents > 0)`                                |
+| `currency`        | `CHAR(3)`      | `NOT NULL DEFAULT 'USD'`, `CHECK (currency ~ '^[A-Z]{3}$')`              |
+| `is_active`       | `BOOLEAN`      | `NOT NULL DEFAULT true`                                                  |
+| `sort_order`      | `INTEGER`      | `NOT NULL DEFAULT 0`, `CHECK (sort_order >= 0)`                          |
+| `image_url`       | `VARCHAR(512)` | `NULL`, `CHECK (image_url IS NULL OR char_length(btrim(image_url)) > 0)` |
+| `created_at`      | `TIMESTAMPTZ`  | `NOT NULL DEFAULT CURRENT_TIMESTAMP`                                     |
+| `updated_at`      | `TIMESTAMPTZ`  | `NOT NULL DEFAULT CURRENT_TIMESTAMP`                                     |
+
+**Index:** `(is_active, sort_order)`
 
 ---
 

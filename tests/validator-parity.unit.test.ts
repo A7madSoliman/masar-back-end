@@ -152,4 +152,50 @@ describe("Frontend validator parity (PR #44)", () => {
       }).success,
     ).toBe(false);
   });
+
+  it("accepts valid dynamic lowercase hyphenated package slugs and rejects malformed ones", () => {
+    const baseHold = {
+      service: "pointToPoint",
+      timing: "onDemand",
+      pickupLocation: "Cairo Airport",
+      dropoffLocation: "Zamalek",
+      passengers: 2,
+      luggage: 1,
+      vehicleClassId: "executive-sedan",
+      contactName: "Tarek Ali",
+      contactEmail: "tarek@example.com",
+      contactPhone: "+201005551234",
+    };
+
+    expect(
+      createBookingHoldBodySchema.safeParse({
+        ...baseHold,
+        packageId: "pyramids",
+      }).success,
+    ).toBe(true);
+    expect(
+      createBookingHoldBodySchema.safeParse({
+        ...baseHold,
+        packageId: "new-alamein-vip",
+      }).success,
+    ).toBe(true);
+    expect(
+      createBookingHoldBodySchema.safeParse({
+        ...baseHold,
+        packageId: "Bad_Slug!",
+      }).success,
+    ).toBe(false);
+    expect(
+      createBookingHoldBodySchema.safeParse({
+        ...baseHold,
+        packageId: "-leading-hyphen",
+      }).success,
+    ).toBe(false);
+    expect(
+      createBookingHoldBodySchema.safeParse({
+        ...baseHold,
+        packageId: "a".repeat(65),
+      }).success,
+    ).toBe(false);
+  });
 });

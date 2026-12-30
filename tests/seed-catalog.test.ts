@@ -1,5 +1,6 @@
 import { afterAll, describe, expect, it } from "vitest";
 import {
+  MOBILITY_PACKAGES_CATALOG,
   resolveCatalogSeedConfig,
   seedCatalog,
   VEHICLE_CLASSES_CATALOG,
@@ -44,9 +45,10 @@ describe("Production-safe fleet catalog bootstrap (db:seed:catalog)", () => {
     ).toThrow(/DATABASE_URL/);
   });
 
-  it("idempotently upserts exactly 3 classes and 6 models without touching demo or user tables", async () => {
+  it("idempotently upserts 3 classes, 6 models, and 6 packages without touching demo or user tables", async () => {
     const canonicalClassSlugs = VEHICLE_CLASSES_CATALOG.map((c) => c.slug);
     const canonicalModelSlugs = VEHICLE_MODELS_CATALOG.map((m) => m.slug);
+    const canonicalPackageSlugs = MOBILITY_PACKAGES_CATALOG.map((p) => p.slug);
 
     const [
       usersBefore,
@@ -73,19 +75,22 @@ describe("Production-safe fleet catalog bootstrap (db:seed:catalog)", () => {
 
       expect(firstRun.classesUpserted).toBe(3);
       expect(firstRun.modelsUpserted).toBe(6);
+      expect(firstRun.packagesUpserted).toBe(6);
       expect(secondRun.classesUpserted).toBe(3);
       expect(secondRun.modelsUpserted).toBe(6);
+      expect(secondRun.packagesUpserted).toBe(6);
 
       // Running twice keeps the exact same IDs without duplicating rows.
       expect(secondRun.classIdBySlug).toEqual(firstRun.classIdBySlug);
       expect(secondRun.modelIdByClassAndName).toEqual(
         firstRun.modelIdByClassAndName,
       );
+      expect(secondRun.packageIdBySlug).toEqual(firstRun.packageIdBySlug);
     } finally {
       process.env.NODE_ENV = originalNodeEnv;
     }
 
-    const [classes, models] = await Promise.all([
+    const [classes, models, packages] = await Promise.all([
       prisma.vehicleClass.findMany({
         where: { slug: { in: canonicalClassSlugs } },
         orderBy: { sortOrder: "asc" },
@@ -94,14 +99,64 @@ describe("Production-safe fleet catalog bootstrap (db:seed:catalog)", () => {
         where: { slug: { in: canonicalModelSlugs } },
         orderBy: { slug: "asc" },
       }),
+      prisma.mobilityPackage.findMany({
+        where: { slug: { in: canonicalPackageSlugs } },
+        orderBy: { sortOrder: "asc" },
+      }),
     ]);
 
     expect(classes).toHaveLength(3);
     expect(classes.map((c) => c.slug)).toEqual(canonicalClassSlugs);
+    expect(classes.map((c) => c.packageSupplementCents)).toEqual([
+      0, 5500, 7000,
+    ]);
+    expect(classes.map((c) => c.onDemandPremiumCents)).toEqual([
+      1500, 1500, 1500,
+    ]);
     expect(models).toHaveLength(6);
     expect(models.map((m) => m.slug).sort()).toEqual(
       [...canonicalModelSlugs].sort(),
     );
+    expect(packages).toHaveLength(6);
+    expect(
+      packages.map((p) => ({
+        slug: p.slug,
+        baseFareCents: p.baseFareCents,
+        sortOrder: p.sortOrder,
+      })),
+    ).toEqual([
+      { slug: "pyramids", baseFareCents: 12000, sortOrder: 1 },
+      { slug: "coast", baseFareCents: 24000, sortOrder: 2 },
+      { slug: "settlement", baseFareCents: 11000, sortOrder: 3 },
+      { slug: "alexandria", baseFareCents: 21000, sortOrder: 4 },
+      { slug: "october", baseFareCents: 11500, sortOrder: 5 },
+      { slug: "ramses", baseFareCents: 8500, sortOrder: 6 },
+    ]);
+
+    // Verify insert-only upsert preserves live edits on mobility_packages.
+    const originalRamses = await prisma.mobilityPackage.findUniqueOrThrow({
+      where: { slug: "ramses" },
+    });
+    try {
+      await prisma.mobilityPackage.update({
+        where: { slug: "ramses" },
+        data: { baseFareCents: 9900, isActive: false },
+      });
+      await seedCatalog(prisma);
+      const afterReseed = await prisma.mobilityPackage.findUniqueOrThrow({
+        where: { slug: "ramses" },
+      });
+      expect(afterReseed.baseFareCents).toBe(9900);
+      expect(afterReseed.isActive).toBe(false);
+    } finally {
+      await prisma.mobilityPackage.update({
+        where: { slug: "ramses" },
+        data: {
+          baseFareCents: originalRamses.baseFareCents,
+          isActive: originalRamses.isActive,
+        },
+      });
+    }
 
     const [
       usersAfter,

@@ -10,6 +10,7 @@ import type {
   PaymentGateway,
 } from "../../src/services/payment-gateway.service.js";
 import { signAuthToken } from "../../src/utils/jwt.js";
+import { seedCatalog } from "../../prisma/seed-catalog.js";
 
 export const BASE_NOW_MS = Date.parse("2028-07-10T09:00:00.000Z");
 export const bookingClock = { nowMs: BASE_NOW_MS };
@@ -33,48 +34,6 @@ export const testApp = createApp({
     allowPaymentSimulation: true,
   },
 });
-
-const CANONICAL_CLASSES = [
-  {
-    slug: "executive-sedan",
-    nameEn: "Executive Sedan",
-    nameAr: "سيدان تنفيذية",
-    nameFr: "Berline exécutive",
-    maxPassengers: 3,
-    maxLuggage: 2,
-    baseFareCents: 8500,
-    hourlyRateCents: 4500,
-    currency: "USD",
-    isActive: true,
-    sortOrder: 1,
-  },
-  {
-    slug: "luxury-sedan",
-    nameEn: "Luxury Sedan",
-    nameAr: "سيدان فاخرة",
-    nameFr: "Berline de luxe",
-    maxPassengers: 3,
-    maxLuggage: 3,
-    baseFareCents: 14500,
-    hourlyRateCents: 7500,
-    currency: "USD",
-    isActive: true,
-    sortOrder: 2,
-  },
-  {
-    slug: "executive-suv",
-    nameEn: "Executive SUV",
-    nameAr: "دفع رباعي تنفيذية",
-    nameFr: "SUV exécutif",
-    maxPassengers: 6,
-    maxLuggage: 5,
-    baseFareCents: 16500,
-    hourlyRateCents: 8500,
-    currency: "USD",
-    isActive: true,
-    sortOrder: 3,
-  },
-] as const;
 
 const CANONICAL_MODELS = [
   {
@@ -145,39 +104,18 @@ function makeAuthCookie(user: { id: string; tokenVersion: number }): string {
 }
 
 async function ensureCanonicalCatalog(): Promise<void> {
-  for (const item of CANONICAL_CLASSES) {
-    const record = await prisma.vehicleClass.upsert({
-      where: { slug: item.slug },
-      update: item,
-      create: item,
-      select: { id: true, slug: true },
-    });
-    classIdBySlug.set(record.slug, record.id);
+  const { classIdBySlug: seededClasses } = await seedCatalog(prisma);
+  for (const [slug, id] of seededClasses) {
+    classIdBySlug.set(slug, id);
   }
-
-  for (const model of CANONICAL_MODELS) {
-    const vehicleClassId = classIdBySlug.get(model.classSlug);
-    if (!vehicleClassId) {
-      throw new Error(`Missing canonical class ${model.classSlug}`);
-    }
-    const record = await prisma.vehicleModel.upsert({
-      where: { slug: model.slug },
-      update: {
-        vehicleClassId,
-        displayName: model.displayName,
-        priceDeltaCents: model.priceDeltaCents,
-        isAvailable: true,
-      },
-      create: {
-        vehicleClassId,
-        slug: model.slug,
-        displayName: model.displayName,
-        priceDeltaCents: model.priceDeltaCents,
-        isAvailable: true,
-      },
-      select: { id: true, slug: true },
-    });
-    modelIdBySlug.set(record.slug, record.id);
+  const models = await prisma.vehicleModel.findMany({
+    where: {
+      slug: { in: CANONICAL_MODELS.map((m) => m.slug) },
+    },
+    select: { id: true, slug: true },
+  });
+  for (const model of models) {
+    modelIdBySlug.set(model.slug, model.id);
   }
 }
 
@@ -246,6 +184,10 @@ async function cleanupTestData(): Promise<void> {
   });
 
   await prisma.vehicleClass.deleteMany({
+    where: { slug: { startsWith: TEST_SLUG_PREFIX } },
+  });
+
+  await prisma.mobilityPackage.deleteMany({
     where: { slug: { startsWith: TEST_SLUG_PREFIX } },
   });
 

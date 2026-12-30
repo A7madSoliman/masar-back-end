@@ -227,7 +227,8 @@ describe("MASAR Postman collection & environment artifacts", () => {
       "POST /api/v1/auth/reset-password",
       "POST /api/v1/auth/google",
       "POST /api/v1/auth/logout",
-      // 03. Booking (3-Stage Checkout)
+      // 03. Booking (3-Stage Checkout) & Public Catalog
+      "GET /api/v1/packages",
       "POST /api/v1/booking/search",
       "POST /api/v1/booking/revalidate",
       "POST /api/v1/booking/holds",

@@ -367,8 +367,22 @@
     },
     {
       "name": "03. Booking (3-Stage Checkout)",
-      "description": "Prepaid-only booking lifecycle: 1) Fleet Search & Quote, 2) Availability Revalidation, 3) Expiring Hold creation/inspection/release & Idempotent Prepaid Payment.",
+      "description": "Prepaid-only booking lifecycle: 0) Public Mobility Packages catalog, 1) Fleet Search & Quote, 2) Availability Revalidation, 3) Expiring Hold creation/inspection/release & Idempotent Prepaid Payment.",
       "item": [
+        {
+          "name": "List Active Mobility Packages",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/packages",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "packages"]
+            },
+            "description": "Returns active database-driven fixed mobility packages ordered by sortOrder with computed startingFareCents, minStartingFareCents, and active vehicle class supplements."
+          },
+          "response": []
+        },
         {
           "name": "Search Vehicles & Quote",
           "request": {
