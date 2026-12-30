@@ -11,6 +11,7 @@ import {
 import {
   calculateVehicleFare,
   type CalculatedFare,
+  type ResolvedMobilityPackage,
 } from "../pricing.service.js";
 
 export type BookingDbClient = PrismaClient | Prisma.TransactionClient;
@@ -40,6 +41,8 @@ export const VEHICLE_CLASS_CATALOG_SELECT = {
   maxLuggage: true,
   baseFareCents: true,
   hourlyRateCents: true,
+  packageSupplementCents: true,
+  onDemandPremiumCents: true,
   currency: true,
   isActive: true,
   sortOrder: true,
@@ -48,6 +51,45 @@ export const VEHICLE_CLASS_CATALOG_SELECT = {
     select: VEHICLE_MODEL_SELECT,
   },
 } satisfies Prisma.VehicleClassSelect;
+
+export const MOBILITY_PACKAGE_PRICING_SELECT = {
+  slug: true,
+  baseFareCents: true,
+  currency: true,
+  isActive: true,
+} satisfies Prisma.MobilityPackageSelect;
+
+export async function resolveActivePackageForPricing(
+  db: BookingDbClient,
+  packageSlug: string,
+): Promise<ResolvedMobilityPackage> {
+  const pkg = await db.mobilityPackage.findUnique({
+    where: { slug: packageSlug },
+    select: MOBILITY_PACKAGE_PRICING_SELECT,
+  });
+
+  if (!pkg) {
+    throw new AppError({
+      statusCode: 404,
+      code: "PACKAGE_NOT_FOUND",
+      message: "Selected mobility package was not found",
+    });
+  }
+
+  if (!pkg.isActive) {
+    throw new AppError({
+      statusCode: 409,
+      code: "PACKAGE_INACTIVE",
+      message: "Selected mobility package is currently inactive",
+    });
+  }
+
+  return {
+    slug: pkg.slug,
+    baseFareCents: pkg.baseFareCents,
+    currency: pkg.currency,
+  };
+}
 
 export type VehicleModelRow = Prisma.VehicleModelGetPayload<{
   select: typeof VEHICLE_MODEL_SELECT;
@@ -408,13 +450,18 @@ export async function resolveAndValidateVehicleSelection(
     });
   }
 
+  const mobilityPackage =
+    input.packageId != null
+      ? await resolveActivePackageForPricing(db, input.packageId)
+      : null;
+
   const fare = calculateVehicleFare({
     service: input.service,
     timing: input.timing,
     pickupLocation: input.pickupLocation,
     dropoffLocation: input.dropoffLocation,
     hours: input.hours,
-    packageId: input.packageId,
+    mobilityPackage,
     vehicleClass,
     vehicleModel,
   });

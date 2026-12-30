@@ -8,12 +8,12 @@ import {
   it,
   vi,
 } from "vitest";
+import { seedCatalog } from "../prisma/seed-catalog.js";
 import { createApp } from "../src/app.js";
 import { disconnectPrisma, prisma } from "../src/config/prisma.js";
-import {
-  computeRouteFactorCents,
-  ON_DEMAND_PREMIUM_CENTS,
-} from "../src/services/pricing.service.js";
+import { computeRouteFactorCents } from "../src/services/pricing.service.js";
+
+const ON_DEMAND_PREMIUM_CENTS = 1500;
 
 const FIXED_NOW = new Date("2028-06-15T08:00:00.000Z");
 const SCHEDULED_AT = "2028-06-15T10:00:00.000Z";
@@ -29,48 +29,6 @@ const testApp = createApp({
     now: () => FIXED_NOW,
   },
 });
-
-const CANONICAL_CLASSES = [
-  {
-    slug: "executive-sedan",
-    nameEn: "Executive Sedan",
-    nameAr: "سيدان تنفيذية",
-    nameFr: "Berline exécutive",
-    maxPassengers: 3,
-    maxLuggage: 2,
-    baseFareCents: 8500,
-    hourlyRateCents: 4500,
-    currency: "USD",
-    isActive: true,
-    sortOrder: 1,
-  },
-  {
-    slug: "luxury-sedan",
-    nameEn: "Luxury Sedan",
-    nameAr: "سيدان فاخرة",
-    nameFr: "Berline de luxe",
-    maxPassengers: 3,
-    maxLuggage: 3,
-    baseFareCents: 14500,
-    hourlyRateCents: 7500,
-    currency: "USD",
-    isActive: true,
-    sortOrder: 2,
-  },
-  {
-    slug: "executive-suv",
-    nameEn: "Executive SUV",
-    nameAr: "دفع رباعي تنفيذية",
-    nameFr: "SUV exécutif",
-    maxPassengers: 6,
-    maxLuggage: 5,
-    baseFareCents: 16500,
-    hourlyRateCents: 8500,
-    currency: "USD",
-    isActive: true,
-    sortOrder: 3,
-  },
-] as const;
 
 const CANONICAL_MODELS = [
   {
@@ -115,39 +73,16 @@ const classIdBySlug = new Map<string, string>();
 const modelIdBySlug = new Map<string, string>();
 
 async function ensureCanonicalCatalog(): Promise<void> {
-  for (const item of CANONICAL_CLASSES) {
-    const record = await prisma.vehicleClass.upsert({
-      where: { slug: item.slug },
-      update: item,
-      create: item,
-      select: { id: true, slug: true },
-    });
-    classIdBySlug.set(record.slug, record.id);
+  const { classIdBySlug: seededClasses } = await seedCatalog(prisma);
+  for (const [slug, id] of seededClasses) {
+    classIdBySlug.set(slug, id);
   }
-
-  for (const model of CANONICAL_MODELS) {
-    const vehicleClassId = classIdBySlug.get(model.classSlug);
-    if (!vehicleClassId) {
-      throw new Error(`Missing canonical class ${model.classSlug}`);
-    }
-    const record = await prisma.vehicleModel.upsert({
-      where: { slug: model.slug },
-      update: {
-        vehicleClassId,
-        displayName: model.displayName,
-        priceDeltaCents: model.priceDeltaCents,
-        isAvailable: true,
-      },
-      create: {
-        vehicleClassId,
-        slug: model.slug,
-        displayName: model.displayName,
-        priceDeltaCents: model.priceDeltaCents,
-        isAvailable: true,
-      },
-      select: { id: true, slug: true },
-    });
-    modelIdBySlug.set(record.slug, record.id);
+  const models = await prisma.vehicleModel.findMany({
+    where: { slug: { in: CANONICAL_MODELS.map((m) => m.slug) } },
+    select: { id: true, slug: true },
+  });
+  for (const model of models) {
+    modelIdBySlug.set(model.slug, model.id);
   }
 }
 
@@ -476,6 +411,94 @@ describe("BE-003 Fleet Catalog, Availability & Quote Engine", () => {
       expect(hourlyPackageRes.body.status).toBe("fail");
       expect(hourlyPackageRes.body.data.code).toBe("VALIDATION_ERROR");
       expect(hourlyPackageRes.body.data.fields.packageId).toBeDefined();
+    });
+
+    it("reflects live DB package price changes in search/revalidate and rejects missing or inactive packages", async () => {
+      const original = await prisma.mobilityPackage.findUniqueOrThrow({
+        where: { slug: "ramses" },
+      });
+      try {
+        await prisma.mobilityPackage.update({
+          where: { slug: "ramses" },
+          data: { baseFareCents: 9700 },
+        });
+        const searchRes = await request(testApp)
+          .post("/api/v1/booking/search")
+          .send({
+            service: "pointToPoint",
+            timing: "scheduled",
+            pickupLocation: "Cairo Airport",
+            dropoffLocation: "Ramses Hotel",
+            scheduledAt: SCHEDULED_AT,
+            passengers: 2,
+            luggage: 1,
+            packageId: "ramses",
+          });
+        expect(searchRes.status).toBe(200);
+        expect(searchRes.body.data.classes[0].fareCents).toBe(9700);
+        expect(searchRes.body.data.classes[1].fareCents).toBe(9700 + 5500);
+
+        const revalidateRes = await request(testApp)
+          .post("/api/v1/booking/revalidate")
+          .send({
+            service: "pointToPoint",
+            timing: "scheduled",
+            pickupLocation: "Cairo Airport",
+            dropoffLocation: "Ramses Hotel",
+            scheduledAt: SCHEDULED_AT,
+            passengers: 2,
+            luggage: 1,
+            packageId: "ramses",
+            vehicleClassId: "executive-sedan",
+            expectedFareCents: 8500,
+          });
+        expect(revalidateRes.status).toBe(200);
+        expect(revalidateRes.body.data.revalidationStatus).toBe("priceChanged");
+        expect(revalidateRes.body.data.fareCents).toBe(9700);
+        expect(revalidateRes.body.data.fareDeltaCents).toBe(1200);
+
+        await prisma.mobilityPackage.update({
+          where: { slug: "ramses" },
+          data: { isActive: false },
+        });
+        const inactiveRes = await request(testApp)
+          .post("/api/v1/booking/search")
+          .send({
+            service: "pointToPoint",
+            timing: "scheduled",
+            pickupLocation: "Cairo Airport",
+            dropoffLocation: "Ramses Hotel",
+            scheduledAt: SCHEDULED_AT,
+            passengers: 2,
+            luggage: 1,
+            packageId: "ramses",
+          });
+        expect(inactiveRes.status).toBe(409);
+        expect(inactiveRes.body.data.code).toBe("PACKAGE_INACTIVE");
+
+        const missingRes = await request(testApp)
+          .post("/api/v1/booking/search")
+          .send({
+            service: "pointToPoint",
+            timing: "scheduled",
+            pickupLocation: "Cairo Airport",
+            dropoffLocation: "Unknown Route",
+            scheduledAt: SCHEDULED_AT,
+            passengers: 2,
+            luggage: 1,
+            packageId: "does-not-exist",
+          });
+        expect(missingRes.status).toBe(404);
+        expect(missingRes.body.data.code).toBe("PACKAGE_NOT_FOUND");
+      } finally {
+        await prisma.mobilityPackage.update({
+          where: { slug: "ramses" },
+          data: {
+            baseFareCents: original.baseFareCents,
+            isActive: original.isActive,
+          },
+        });
+      }
     });
 
     it("filters out under-capacity classes and returns empty capacity reason when none fit", async () => {

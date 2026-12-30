@@ -102,6 +102,66 @@ describe("BE-004 Atomic Prepaid Checkout, Auth, Idempotency & Concurrency", () =
       expect(releaseConsumedRes.body.data.code).toBe("HOLD_ALREADY_CONSUMED");
     });
 
+    it("keeps a fixed-package hold price-frozen through checkout even if the package price changes or is deactivated", async () => {
+      const original = await prisma.mobilityPackage.findUniqueOrThrow({
+        where: { slug: "ramses" },
+      });
+      try {
+        const holdRes = await request(testApp)
+          .post("/api/v1/booking/holds")
+          .set("Cookie", personalUserA.cookie)
+          .send(
+            buildHoldPayload({
+              packageId: "ramses",
+              vehicleModelId: null,
+              expectedFareCents: 8500,
+            }),
+          );
+        expect(holdRes.status).toBe(201);
+        const holdId = holdRes.body.data.hold.id as string;
+        expect(holdRes.body.data.hold.quotedFareCents).toBe(8500);
+
+        // Mutate price and deactivate package after hold creation.
+        await prisma.mobilityPackage.update({
+          where: { slug: "ramses" },
+          data: { baseFareCents: 15000, isActive: false },
+        });
+
+        // New hold attempts must fail with 409 PACKAGE_INACTIVE.
+        const blockedHold = await request(testApp)
+          .post("/api/v1/booking/holds")
+          .set("Cookie", personalUserA.cookie)
+          .send(
+            buildHoldPayload({
+              packageId: "ramses",
+              vehicleModelId: null,
+            }),
+          );
+        expect(blockedHold.status).toBe(409);
+        expect(blockedHold.body.data.code).toBe("PACKAGE_INACTIVE");
+
+        // Existing hold completes checkout at its locked 8500-cent quote.
+        const checkoutRes = await checkoutViaApi(
+          testApp,
+          holdId,
+          `${TEST_IDEMPOTENCY_PREFIX}frozen-pkg-pay-1`,
+          { cookie: personalUserA.cookie },
+        );
+        expect(checkoutRes.status).toBe(201);
+        expect(checkoutRes.body.data.trip.fareCents).toBe(8500);
+        expect(checkoutRes.body.data.trip.packageId).toBe("ramses");
+        expect(checkoutRes.body.data.payment.amountCents).toBe(8500);
+      } finally {
+        await prisma.mobilityPackage.update({
+          where: { slug: "ramses" },
+          data: {
+            baseFareCents: original.baseFareCents,
+            isActive: original.isActive,
+          },
+        });
+      }
+    });
+
     it("creates a scoped corporate trip and receipt for an active corporate member via /checkout alias", async () => {
       const holdRes = await request(testApp)
         .post("/api/v1/booking/holds")

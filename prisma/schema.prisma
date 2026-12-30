@@ -209,26 +209,46 @@ model OrganizationMember {
 }
 
 model VehicleClass {
-  id              String   @id @default(uuid()) @db.Uuid
-  slug            String   @unique @db.VarChar(40)
-  nameEn          String   @map("name_en") @db.VarChar(80)
-  nameAr          String   @map("name_ar") @db.VarChar(80)
-  nameFr          String   @map("name_fr") @db.VarChar(80)
-  maxPassengers   Int      @map("max_passengers")
-  maxLuggage      Int      @map("max_luggage")
-  baseFareCents   Int      @map("base_fare_cents")
-  hourlyRateCents Int      @map("hourly_rate_cents")
-  currency        String   @default("USD") @db.Char(3)
-  isActive        Boolean  @default(true) @map("is_active")
-  sortOrder       Int      @default(0) @map("sort_order")
-  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt       DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  id                     String   @id @default(uuid()) @db.Uuid
+  slug                   String   @unique @db.VarChar(40)
+  nameEn                 String   @map("name_en") @db.VarChar(80)
+  nameAr                 String   @map("name_ar") @db.VarChar(80)
+  nameFr                 String   @map("name_fr") @db.VarChar(80)
+  maxPassengers          Int      @map("max_passengers")
+  maxLuggage             Int      @map("max_luggage")
+  baseFareCents          Int      @map("base_fare_cents")
+  hourlyRateCents        Int      @map("hourly_rate_cents")
+  packageSupplementCents Int      @default(0) @map("package_supplement_cents")
+  onDemandPremiumCents   Int      @default(1500) @map("on_demand_premium_cents")
+  currency               String   @default("USD") @db.Char(3)
+  isActive               Boolean  @default(true) @map("is_active")
+  sortOrder              Int      @default(0) @map("sort_order")
+  createdAt              DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt              DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   models       VehicleModel[]
   bookingHolds BookingHold[]
   trips        Trip[]
 
   @@map("vehicle_classes")
+}
+
+model MobilityPackage {
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  slug          String   @unique @db.VarChar(64)
+  nameEn        String   @map("name_en") @db.VarChar(120)
+  nameAr        String   @map("name_ar") @db.VarChar(120)
+  nameFr        String   @map("name_fr") @db.VarChar(120)
+  baseFareCents Int      @map("base_fare_cents")
+  currency      String   @default("USD") @db.Char(3)
+  isActive      Boolean  @default(true) @map("is_active")
+  sortOrder     Int      @default(0) @map("sort_order")
+  imageUrl      String?  @map("image_url") @db.VarChar(512)
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([isActive, sortOrder])
+  @@map("mobility_packages")
 }
 
 model VehicleModel {

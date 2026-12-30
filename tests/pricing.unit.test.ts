@@ -2,16 +2,16 @@ import { describe, expect, it } from "vitest";
 import {
   calculateVehicleFare,
   computeRouteFactorCents,
-  EXECUTIVE_SEDAN_BASELINE_CENTS,
-  FIXED_PACKAGE_BASE_FARE_CENTS,
-  getPackageSupplementCents,
-  ON_DEMAND_PREMIUM_CENTS,
 } from "../src/services/pricing.service.js";
+
+const ON_DEMAND_PREMIUM_CENTS = 1500;
 
 const executiveSedan = {
   slug: "executive-sedan",
   baseFareCents: 8500,
   hourlyRateCents: 4500,
+  packageSupplementCents: 0,
+  onDemandPremiumCents: ON_DEMAND_PREMIUM_CENTS,
   currency: "USD",
 };
 
@@ -19,6 +19,8 @@ const luxurySedan = {
   slug: "luxury-sedan",
   baseFareCents: 14500,
   hourlyRateCents: 7500,
+  packageSupplementCents: 5500,
+  onDemandPremiumCents: ON_DEMAND_PREMIUM_CENTS,
   currency: "USD",
 };
 
@@ -26,10 +28,30 @@ const executiveSuv = {
   slug: "executive-suv",
   baseFareCents: 16500,
   hourlyRateCents: 8500,
+  packageSupplementCents: 7000,
+  onDemandPremiumCents: ON_DEMAND_PREMIUM_CENTS,
   currency: "USD",
 };
 
-describe("BE-003 pricing.service unit tests", () => {
+const pyramidsPackage = {
+  slug: "pyramids",
+  baseFareCents: 12000,
+  currency: "USD",
+};
+
+const coastPackage = {
+  slug: "coast",
+  baseFareCents: 24000,
+  currency: "USD",
+};
+
+const ramsesPackage = {
+  slug: "ramses",
+  baseFareCents: 8500,
+  currency: "USD",
+};
+
+describe("BE-003 / BE-008 pricing.service unit tests", () => {
   it("computes a deterministic route factor in integer cents matching frontend formula", () => {
     const first = computeRouteFactorCents("  Cairo Airport ", "zamalek  ");
     const second = computeRouteFactorCents("cairo airport", "Zamalek");
@@ -76,20 +98,20 @@ describe("BE-003 pricing.service unit tests", () => {
     expect(modelQuote.breakdown.modelDeltaCents).toBe(1500);
   });
 
-  it("calculates pointToPoint + onDemand with premium and ignores any model delta", () => {
+  it("calculates pointToPoint + onDemand with DB-supplied class premium and ignores any model delta", () => {
     const routeFactor = computeRouteFactorCents("Maadi", "Smart Village");
     const quote = calculateVehicleFare({
       service: "pointToPoint",
       timing: "onDemand",
       pickupLocation: "Maadi",
       dropoffLocation: "Smart Village",
-      vehicleClass: luxurySedan,
+      vehicleClass: { ...luxurySedan, onDemandPremiumCents: 2200 },
       vehicleModel: { priceDeltaCents: 2500 },
     });
     expect(quote.pricingKind).toBe("customQuote");
-    expect(quote.breakdown.onDemandPremiumCents).toBe(ON_DEMAND_PREMIUM_CENTS);
+    expect(quote.breakdown.onDemandPremiumCents).toBe(2200);
     expect(quote.breakdown.modelDeltaCents).toBe(0);
-    expect(quote.fareCents).toBe(14500 + routeFactor + ON_DEMAND_PREMIUM_CENTS);
+    expect(quote.fareCents).toBe(14500 + routeFactor + 2200);
   });
 
   it("calculates hourly fares for scheduled and onDemand timings linearly by hours", () => {
@@ -120,13 +142,13 @@ describe("BE-003 pricing.service unit tests", () => {
     expect(onDemand2h.fareCents).toBe(8500 * 2 + ON_DEMAND_PREMIUM_CENTS);
   });
 
-  it("calculates fixed package fares across all canonical vehicle classes", () => {
+  it("calculates fixed package fares strictly from provided package and class supplement values", () => {
     const pyramidsSedan = calculateVehicleFare({
       service: "pointToPoint",
       timing: "scheduled",
       pickupLocation: "Downtown Cairo",
       dropoffLocation: "Giza Pyramids",
-      packageId: "pyramids",
+      mobilityPackage: pyramidsPackage,
       vehicleClass: executiveSedan,
     });
     const pyramidsLuxury = calculateVehicleFare({
@@ -134,7 +156,7 @@ describe("BE-003 pricing.service unit tests", () => {
       timing: "scheduled",
       pickupLocation: "Downtown Cairo",
       dropoffLocation: "Giza Pyramids",
-      packageId: "pyramids",
+      mobilityPackage: pyramidsPackage,
       vehicleClass: luxurySedan,
     });
     const pyramidsSuv = calculateVehicleFare({
@@ -142,7 +164,7 @@ describe("BE-003 pricing.service unit tests", () => {
       timing: "scheduled",
       pickupLocation: "Downtown Cairo",
       dropoffLocation: "Giza Pyramids",
-      packageId: "pyramids",
+      mobilityPackage: pyramidsPackage,
       vehicleClass: executiveSuv,
     });
     const coastSedan = calculateVehicleFare({
@@ -150,8 +172,16 @@ describe("BE-003 pricing.service unit tests", () => {
       timing: "scheduled",
       pickupLocation: "Cairo",
       dropoffLocation: "North Coast",
-      packageId: "coast",
+      mobilityPackage: coastPackage,
       vehicleClass: executiveSedan,
+    });
+    const ramsesSuv = calculateVehicleFare({
+      service: "pointToPoint",
+      timing: "scheduled",
+      pickupLocation: "Cairo",
+      dropoffLocation: "Ramses Hotel",
+      mobilityPackage: ramsesPackage,
+      vehicleClass: executiveSuv,
     });
 
     expect(pyramidsSedan.pricingKind).toBe("fixedPackage");
@@ -159,17 +189,25 @@ describe("BE-003 pricing.service unit tests", () => {
     expect(pyramidsSedan.fareCents).toBe(12000);
     expect(pyramidsLuxury.fareCents).toBe(17500);
     expect(pyramidsSuv.fareCents).toBe(19000);
-    expect(coastSedan.fareCents).toBe(FIXED_PACKAGE_BASE_FARE_CENTS.coast);
+    expect(coastSedan.fareCents).toBe(24000);
+    expect(ramsesSuv.fareCents).toBe(15500);
   });
 
-  it("falls back safely for custom class slugs and prototype property names", () => {
-    expect(getPackageSupplementCents("custom-van", 20000)).toBe(
-      20000 - EXECUTIVE_SEDAN_BASELINE_CENTS,
-    );
-    expect(getPackageSupplementCents("budget-car", 5000)).toBe(0);
-    expect(getPackageSupplementCents("toString", 12500)).toBe(
-      12500 - EXECUTIVE_SEDAN_BASELINE_CENTS,
-    );
+  it("throws MIXED_CATALOG_CURRENCIES when package currency does not match class currency", () => {
+    expect(() =>
+      calculateVehicleFare({
+        service: "pointToPoint",
+        timing: "scheduled",
+        pickupLocation: "Cairo",
+        dropoffLocation: "Giza",
+        mobilityPackage: {
+          slug: "pyramids",
+          baseFareCents: 12000,
+          currency: "EUR",
+        },
+        vehicleClass: executiveSedan,
+      }),
+    ).toThrow(/currency/i);
   });
 
   it("throws INVALID_HOURS defensively if hourly fare is called without positive integer hours", () => {
@@ -190,7 +228,7 @@ describe("BE-003 pricing.service unit tests", () => {
       timing: "onDemand",
       pickupLocation: "Downtown Cairo",
       dropoffLocation: "Giza Pyramids",
-      packageId: "pyramids",
+      mobilityPackage: pyramidsPackage,
       vehicleClass: luxurySedan,
       vehicleModel: { priceDeltaCents: 2500 },
     });

@@ -105,10 +105,10 @@ pnpm run db:migrate
 
 Choose the appropriate seed script:
 
-| Command                    | Safe in `NODE_ENV=production`?      | What It Writes                                                                                                                                                                         |
-| -------------------------- | ----------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `pnpm run db:seed:catalog` | **Yes** (idempotent)                | Upserts **only** the canonical 3 `vehicle_classes` and 6 `vehicle_models`. Zero demo users, organizations, trips, or inquiries.                                                        |
-| `pnpm run db:seed`         | **No** (hard-refused in production) | Calls `seedCatalog` plus idempotent demo users (Nukhba Executive Group + Tarek El-Masry), memberships, paid trips, payments, and receipts. Requires a non-default `SEED_DEV_PASSWORD`. |
+| Command                    | Safe in `NODE_ENV=production`?      | What It Writes                                                                                                                                                                                                                                                                              |
+| -------------------------- | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pnpm run db:seed:catalog` | **Yes** (idempotent)                | Upserts the canonical 3 `vehicle_classes` (resets class defaults if modified), 6 `vehicle_models`, and insert-only bootstraps the 6 `mobility_packages` (`update: {}`, preserving live price, name, `imageUrl`, and `isActive` edits). Zero demo users, organizations, trips, or inquiries. |
+| `pnpm run db:seed`         | **No** (hard-refused in production) | Calls `seedCatalog` plus idempotent demo users (Nukhba Executive Group + Tarek El-Masry), memberships, paid trips, payments, and receipts. Requires a non-default `SEED_DEV_PASSWORD`.                                                                                                      |
 
 ```bash
 # Minimal production-parity fleet catalog only:

@@ -8,6 +8,7 @@ All endpoints return unified **JSend** envelopes (`success`, `fail`, `error`) as
 | ------------------- | -------------------------------------------------------------- |
 | `GET /health`       | Liveness & PostgreSQL readiness check (dedicated rate limiter) |
 | `/api/v1/auth`      | Single Identity auth, OTP verification, password reset, Google |
+| `/api/v1/packages`  | Public active fixed mobility packages & class supplements      |
 | `/api/v1/booking`   | Fleet search, quote revalidation, expiring holds, checkout     |
 | `/api/v1/account`   | Authenticated personal overview, bookings, receipts, profile   |
 | `/api/v1/corporate` | Tenant-scoped overview, trips, derived `STM-YYYY-MM`, members  |
@@ -123,3 +124,20 @@ pnpm dev
 #    Verify Arabic RTL rendering and that corporate invite links point to:
 #    http://localhost:3000/<locale>/dashboard/accept-invite?token=<64-hex>
 ```
+
+---
+
+## 5. `GET /api/v1/packages` (`BE-008`)
+
+Public read-only catalog endpoint returning active database-driven fixed mobility packages ordered by `sortOrder ASC, slug ASC`, plus active vehicle class package supplements and on-demand premiums.
+
+- **Authentication:** None (public, covered by baseline rate limiter).
+- **Cache Header:** `Cache-Control: public, max-age=0, s-maxage=30, stale-while-revalidate=60`.
+- **Empty Table Behavior:** Returns `200 OK` with `packages: []` and `minStartingFareCents: null`.
+- **Currency Integrity:** Throws `500 MIXED_CATALOG_CURRENCIES` if active packages and vehicle classes contain mixed currencies.
+
+### Booking Error Codes for Fixed Packages
+
+- `404 PACKAGE_NOT_FOUND` — Requested `packageId` slug does not exist in `mobility_packages`.
+- `409 PACKAGE_INACTIVE` — Requested `packageId` exists in `mobility_packages` with `is_active = false`.
+- `400 VALIDATION_ERROR` — Malformed `packageId` slug (must match `/^[a-z0-9]+(?:-[a-z0-9]+)*$/`, 1–64 chars) or `packageId` supplied on an `hourly` booking.

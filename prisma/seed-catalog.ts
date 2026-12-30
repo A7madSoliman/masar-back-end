@@ -18,6 +18,8 @@ export interface VehicleClassCatalogEntry {
   readonly maxLuggage: number;
   readonly baseFareCents: number;
   readonly hourlyRateCents: number;
+  readonly packageSupplementCents: number;
+  readonly onDemandPremiumCents: number;
   readonly currency: string;
   readonly isActive: boolean;
   readonly sortOrder: number;
@@ -30,6 +32,18 @@ export interface VehicleModelCatalogEntry {
   readonly priceDeltaCents: number;
 }
 
+export interface MobilityPackageCatalogEntry {
+  readonly slug: string;
+  readonly nameEn: string;
+  readonly nameAr: string;
+  readonly nameFr: string;
+  readonly baseFareCents: number;
+  readonly currency: string;
+  readonly isActive: boolean;
+  readonly sortOrder: number;
+  readonly imageUrl: string;
+}
+
 export const VEHICLE_CLASSES_CATALOG: readonly VehicleClassCatalogEntry[] = [
   {
     slug: "executive-sedan",
@@ -40,6 +54,8 @@ export const VEHICLE_CLASSES_CATALOG: readonly VehicleClassCatalogEntry[] = [
     maxLuggage: 2,
     baseFareCents: 8500,
     hourlyRateCents: 4500,
+    packageSupplementCents: 0,
+    onDemandPremiumCents: 1500,
     currency: "USD",
     isActive: true,
     sortOrder: 1,
@@ -53,6 +69,8 @@ export const VEHICLE_CLASSES_CATALOG: readonly VehicleClassCatalogEntry[] = [
     maxLuggage: 3,
     baseFareCents: 14500,
     hourlyRateCents: 7500,
+    packageSupplementCents: 5500,
+    onDemandPremiumCents: 1500,
     currency: "USD",
     isActive: true,
     sortOrder: 2,
@@ -66,11 +84,83 @@ export const VEHICLE_CLASSES_CATALOG: readonly VehicleClassCatalogEntry[] = [
     maxLuggage: 5,
     baseFareCents: 16500,
     hourlyRateCents: 8500,
+    packageSupplementCents: 7000,
+    onDemandPremiumCents: 1500,
     currency: "USD",
     isActive: true,
     sortOrder: 3,
   },
 ];
+
+export const MOBILITY_PACKAGES_CATALOG: readonly MobilityPackageCatalogEntry[] =
+  [
+    {
+      slug: "pyramids",
+      nameEn: "Cairo Airport - Giza Pyramids",
+      nameAr: "مطار القاهرة - أهرامات الجيزة",
+      nameFr: "Aéroport du Caire - Pyramides de Gizeh",
+      baseFareCents: 12000,
+      currency: "USD",
+      isActive: true,
+      sortOrder: 1,
+      imageUrl: "/images/marketing/packages/pyramids.webp",
+    },
+    {
+      slug: "coast",
+      nameEn: "Cairo Airport - North Coast",
+      nameAr: "مطار القاهرة - الساحل الشمالي",
+      nameFr: "Aéroport du Caire - Côte Nord",
+      baseFareCents: 24000,
+      currency: "USD",
+      isActive: true,
+      sortOrder: 2,
+      imageUrl: "/images/marketing/packages/coast.webp",
+    },
+    {
+      slug: "settlement",
+      nameEn: "Cairo Airport - Fifth Settlement",
+      nameAr: "مطار القاهرة - التجمع الخامس",
+      nameFr: "Aéroport du Caire - Cinquième District",
+      baseFareCents: 11000,
+      currency: "USD",
+      isActive: true,
+      sortOrder: 3,
+      imageUrl: "/images/marketing/packages/settlement.webp",
+    },
+    {
+      slug: "alexandria",
+      nameEn: "Cairo Airport - Alexandria",
+      nameAr: "مطار القاهرة - الإسكندرية",
+      nameFr: "Aéroport du Caire - Alexandrie",
+      baseFareCents: 21000,
+      currency: "USD",
+      isActive: true,
+      sortOrder: 4,
+      imageUrl: "/images/marketing/packages/alexandria.webp",
+    },
+    {
+      slug: "october",
+      nameEn: "Cairo Airport - 6th of October City",
+      nameAr: "مطار القاهرة - 6 أكتوبر",
+      nameFr: "Aéroport du Caire - Ville du 6 Octobre",
+      baseFareCents: 11500,
+      currency: "USD",
+      isActive: true,
+      sortOrder: 5,
+      imageUrl: "/images/marketing/packages/october.webp",
+    },
+    {
+      slug: "ramses",
+      nameEn: "Cairo Airport - Ramses Hotel",
+      nameAr: "مطار القاهرة - فندق رمسيس",
+      nameFr: "Aéroport du Caire - Hôtel Ramsès",
+      baseFareCents: 8500,
+      currency: "USD",
+      isActive: true,
+      sortOrder: 6,
+      imageUrl: "/images/marketing/packages/ramses.webp",
+    },
+  ];
 
 export const VEHICLE_MODELS_CATALOG: readonly VehicleModelCatalogEntry[] = [
   {
@@ -114,14 +204,16 @@ export const VEHICLE_MODELS_CATALOG: readonly VehicleModelCatalogEntry[] = [
 export interface SeedCatalogResult {
   classIdBySlug: Map<string, string>;
   modelIdByClassAndName: Map<string, string>;
+  packageIdBySlug: Map<string, string>;
   classesUpserted: number;
   modelsUpserted: number;
+  packagesUpserted: number;
 }
 
 /**
  * Resolves configuration for the production-safe fleet catalog bootstrap script.
  * Explicitly permitted in all environments including NODE_ENV=production because
- * it only upserts canonical vehicle classes and models (zero demo records).
+ * it only upserts canonical vehicle classes, models, and mobility packages (zero demo records).
  */
 export function resolveCatalogSeedConfig(
   envObj: NodeJS.ProcessEnv = process.env,
@@ -134,7 +226,10 @@ export function resolveCatalogSeedConfig(
 }
 
 /**
- * Idempotently upserts ONLY the canonical 3 vehicle classes and 6 vehicle models.
+ * Idempotently upserts the canonical 3 vehicle classes, 6 vehicle models, and
+ * 6 mobility packages. Mobility packages use insert-only upserts (`update: {}`)
+ * so re-running this script never overwrites live price, name, imageUrl, or
+ * isActive edits made directly in production.
  * Safe to run repeatedly in development, test, staging, and production.
  */
 export async function seedCatalog(
@@ -178,11 +273,23 @@ export async function seedCatalog(
     );
   }
 
+  const packageIdBySlug = new Map<string, string>();
+  for (const pkg of MOBILITY_PACKAGES_CATALOG) {
+    const record = await prisma.mobilityPackage.upsert({
+      where: { slug: pkg.slug },
+      update: {},
+      create: { ...pkg },
+    });
+    packageIdBySlug.set(record.slug, record.id);
+  }
+
   return {
     classIdBySlug,
     modelIdByClassAndName,
+    packageIdBySlug,
     classesUpserted: classIdBySlug.size,
     modelsUpserted: modelIdByClassAndName.size,
+    packagesUpserted: packageIdBySlug.size,
   };
 }
 
@@ -208,7 +315,7 @@ async function runSeedCatalogCli(): Promise<void> {
   try {
     const result = await seedCatalog(prisma);
     console.log(
-      `MASAR fleet catalog seed complete (${result.classesUpserted} classes, ${result.modelsUpserted} models).`,
+      `MASAR fleet catalog seed complete (${result.classesUpserted} classes, ${result.modelsUpserted} models, ${result.packagesUpserted} packages).`,
     );
   } finally {
     await prisma.$disconnect();

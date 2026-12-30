@@ -14,6 +14,7 @@ import { createBookingRouter } from "./routes/booking.routes.js";
 import { createCorporateRouter } from "./routes/corporate.routes.js";
 import { createHealthRouter } from "./routes/health.routes.js";
 import { createInquiryRouter } from "./routes/inquiry.routes.js";
+import { createPackagesRouter } from "./routes/packages.routes.js";
 import type { GoogleIdTokenVerifier } from "./services/auth.service.js";
 import { createDefaultMailTransport } from "./services/mail/mail-transport.js";
 import type { MailTransport } from "./services/mail/mail-transport.js";
@@ -154,6 +155,8 @@ export function createApp(options: CreateAppOptions = {}): Express {
       verifyGoogleIdToken: options.auth?.verifyGoogleIdToken,
     }),
   );
+  app.use("/api/v1/packages", createPackagesRouter());
+
   app.use(
     "/api/v1/booking",
     createBookingRouter({
