@@ -1,4 +1,4 @@
-import type { Request, RequestHandler } from "express";
+import type { Request, RequestHandler, Response } from "express";
 import {
   getValidatedBody,
   getValidatedParams,
@@ -81,40 +81,40 @@ function resolveIdempotencyKey(
 export function createBookingController(options: BookingControllerOptions) {
   const { bookingQuoteService, bookingCheckoutService } = options;
 
-  const search: RequestHandler = async (req, res) => {
+  const search: RequestHandler = async (req: Request, res: Response) => {
     const body = getValidatedBody<BookingSearchBody>(req);
     const result = await bookingQuoteService.searchVehicles(body);
     res.status(200).json(jsendSuccess(result));
   };
 
-  const revalidate: RequestHandler = async (req, res) => {
+  const revalidate: RequestHandler = async (req: Request, res: Response) => {
     const body = getValidatedBody<BookingRevalidateBody>(req);
     const result = await bookingQuoteService.revalidateSelection(body);
     res.status(200).json(jsendSuccess(result));
   };
 
-  const createHold: RequestHandler = async (req, res) => {
+  const createHold: RequestHandler = async (req: Request, res: Response) => {
     const body = getValidatedBody<CreateBookingHoldBody>(req);
     const actor = buildBookingActor(req);
     const result = await bookingCheckoutService.createHold(body, actor);
     res.status(201).json(jsendSuccess(result));
   };
 
-  const getHold: RequestHandler = async (req, res) => {
+  const getHold: RequestHandler = async (req: Request, res: Response) => {
     const params = getValidatedParams<BookingHoldIdParams>(req);
     const actor = buildBookingActor(req);
     const result = await bookingCheckoutService.getHold(params.id, actor);
     res.status(200).json(jsendSuccess(result));
   };
 
-  const releaseHold: RequestHandler = async (req, res) => {
+  const releaseHold: RequestHandler = async (req: Request, res: Response) => {
     const params = getValidatedParams<BookingHoldIdParams>(req);
     const actor = buildBookingActor(req);
     const result = await bookingCheckoutService.releaseHold(params.id, actor);
     res.status(200).json(jsendSuccess(result));
   };
 
-  const checkout: RequestHandler = async (req, res) => {
+  const checkout: RequestHandler = async (req: Request, res: Response) => {
     const body = getValidatedBody<BookingCheckoutBody>(req);
     const idempotencyKey = resolveIdempotencyKey(req, body.idempotencyKey);
     const actor = buildBookingActor(req, body.guestHoldToken);

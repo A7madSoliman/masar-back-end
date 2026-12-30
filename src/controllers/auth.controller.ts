@@ -1,4 +1,4 @@
-import type { Request, RequestHandler } from "express";
+import type { Request, RequestHandler, Response } from "express";
 import { env } from "../config/env.js";
 import { getValidatedBody } from "../middlewares/validate.middleware.js";
 import type { AuthService } from "../services/auth.service.js";
@@ -39,7 +39,7 @@ export function createAuthController(options: AuthControllerOptions) {
   const cookieName = options.cookieName ?? env.COOKIE_NAME;
   const jwtExpiresIn = options.jwtExpiresIn ?? env.JWT_EXPIRES_IN;
 
-  const signup: RequestHandler = async (req, res) => {
+  const signup: RequestHandler = async (req: Request, res: Response) => {
     const body = getValidatedBody<SignupBody>(req);
     const locale = resolveRequestLocale(req.header("Accept-Language"));
     const result = await authService.signup(body, { locale });
@@ -51,7 +51,7 @@ export function createAuthController(options: AuthControllerOptions) {
     res.status(201).json(jsendSuccess({ user: result.user }));
   };
 
-  const login: RequestHandler = async (req, res) => {
+  const login: RequestHandler = async (req: Request, res: Response) => {
     const body = getValidatedBody<LoginBody>(req);
     const result = await authService.login(body);
     setAuthCookie(res, result.token, {
@@ -63,7 +63,7 @@ export function createAuthController(options: AuthControllerOptions) {
     res.status(200).json(jsendSuccess({ user: result.user }));
   };
 
-  const logout: RequestHandler = async (req, res) => {
+  const logout: RequestHandler = async (req: Request, res: Response) => {
     if (req.user?.id) {
       await authService.logout(req.user.id);
     }
@@ -71,13 +71,16 @@ export function createAuthController(options: AuthControllerOptions) {
     res.status(200).json(jsendSuccess({ message: "Signed out successfully" }));
   };
 
-  const me: RequestHandler = async (req, res) => {
+  const me: RequestHandler = async (req: Request, res: Response) => {
     const userId = getAuthenticatedUserId(req);
     const result = await authService.getMe(userId);
     res.status(200).json(jsendSuccess(result));
   };
 
-  const resendEmailVerification: RequestHandler = async (req, res) => {
+  const resendEmailVerification: RequestHandler = async (
+    req: Request,
+    res: Response,
+  ) => {
     const userId = getAuthenticatedUserId(req);
     const locale = resolveRequestLocale(req.header("Accept-Language"));
     const result = await authService.resendEmailVerification(userId, {
@@ -86,28 +89,31 @@ export function createAuthController(options: AuthControllerOptions) {
     res.status(200).json(jsendSuccess(result));
   };
 
-  const verifyEmail: RequestHandler = async (req, res) => {
+  const verifyEmail: RequestHandler = async (req: Request, res: Response) => {
     const userId = getAuthenticatedUserId(req);
     const body = getValidatedBody<VerifyEmailBody>(req);
     const result = await authService.verifyEmail(userId, body.code);
     res.status(200).json(jsendSuccess(result));
   };
 
-  const forgotPassword: RequestHandler = async (req, res) => {
+  const forgotPassword: RequestHandler = async (
+    req: Request,
+    res: Response,
+  ) => {
     const body = getValidatedBody<ForgotPasswordBody>(req);
     const locale = resolveRequestLocale(req.header("Accept-Language"));
     const result = await authService.forgotPassword(body.email, { locale });
     res.status(200).json(jsendSuccess(result));
   };
 
-  const resetPassword: RequestHandler = async (req, res) => {
+  const resetPassword: RequestHandler = async (req: Request, res: Response) => {
     const body = getValidatedBody<ResetPasswordBody>(req);
     const result = await authService.resetPassword(body);
     clearAuthCookie(res, { isProduction, cookieName });
     res.status(200).json(jsendSuccess(result));
   };
 
-  const googleAuth: RequestHandler = async (req, res) => {
+  const googleAuth: RequestHandler = async (req: Request, res: Response) => {
     const body = getValidatedBody<GoogleAuthBody>(req);
     const result = await authService.googleAuth(body.idToken);
     setAuthCookie(res, result.token, {

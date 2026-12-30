@@ -1,4 +1,4 @@
-import type { Request, RequestHandler } from "express";
+import type { Request, RequestHandler, Response } from "express";
 import { env } from "../config/env.js";
 import {
   getValidatedBody,
@@ -42,20 +42,23 @@ export function createAccountController(options: AccountControllerOptions) {
   const cookieName = options.cookieName ?? env.COOKIE_NAME;
   const jwtExpiresIn = options.jwtExpiresIn ?? env.JWT_EXPIRES_IN;
 
-  const getOverview: RequestHandler = async (req, res) => {
+  const getOverview: RequestHandler = async (req: Request, res: Response) => {
     const userId = getAuthenticatedUserId(req);
     const result = await accountService.getOverview(userId);
     res.status(200).json(jsendSuccess(result));
   };
 
-  const listBookings: RequestHandler = async (req, res) => {
+  const listBookings: RequestHandler = async (req: Request, res: Response) => {
     const userId = getAuthenticatedUserId(req);
     const query = getValidatedQuery<ListAccountBookingsQuery>(req);
     const result = await accountService.listBookings(userId, query);
     res.status(200).json(jsendSuccess(result));
   };
 
-  const getBookingDetail: RequestHandler = async (req, res) => {
+  const getBookingDetail: RequestHandler = async (
+    req: Request,
+    res: Response,
+  ) => {
     const userId = getAuthenticatedUserId(req);
     const params = getValidatedParams<AccountBookingParams>(req);
     const result = await accountService.getBookingDetail(
@@ -65,34 +68,40 @@ export function createAccountController(options: AccountControllerOptions) {
     res.status(200).json(jsendSuccess(result));
   };
 
-  const listReceipts: RequestHandler = async (req, res) => {
+  const listReceipts: RequestHandler = async (req: Request, res: Response) => {
     const userId = getAuthenticatedUserId(req);
     const query = getValidatedQuery<ListAccountReceiptsQuery>(req);
     const result = await accountService.listReceipts(userId, query);
     res.status(200).json(jsendSuccess(result));
   };
 
-  const getReceiptDetail: RequestHandler = async (req, res) => {
+  const getReceiptDetail: RequestHandler = async (
+    req: Request,
+    res: Response,
+  ) => {
     const userId = getAuthenticatedUserId(req);
     const params = getValidatedParams<AccountReceiptParams>(req);
     const result = await accountService.getReceiptDetail(userId, params.id);
     res.status(200).json(jsendSuccess(result));
   };
 
-  const getProfile: RequestHandler = async (req, res) => {
+  const getProfile: RequestHandler = async (req: Request, res: Response) => {
     const userId = getAuthenticatedUserId(req);
     const result = await accountService.getProfile(userId);
     res.status(200).json(jsendSuccess(result));
   };
 
-  const updateProfile: RequestHandler = async (req, res) => {
+  const updateProfile: RequestHandler = async (req: Request, res: Response) => {
     const userId = getAuthenticatedUserId(req);
     const body = getValidatedBody<UpdateProfileBody>(req);
     const result = await accountService.updateProfile(userId, body);
     res.status(200).json(jsendSuccess(result));
   };
 
-  const changePassword: RequestHandler = async (req, res) => {
+  const changePassword: RequestHandler = async (
+    req: Request,
+    res: Response,
+  ) => {
     const userId = getAuthenticatedUserId(req);
     const body = getValidatedBody<ChangePasswordBody>(req);
     const result = await accountService.changePassword(userId, body);

@@ -1,4 +1,4 @@
-import type { Request, RequestHandler } from "express";
+import type { Request, RequestHandler, Response } from "express";
 import {
   getValidatedBody,
   getValidatedParams,
@@ -59,7 +59,7 @@ export function createCorporateController(options: CorporateControllerOptions) {
   const { tripsService, statementsService, membersService, invitesService } =
     options;
 
-  const getOverview: RequestHandler = async (req, res) => {
+  const getOverview: RequestHandler = async (req: Request, res: Response) => {
     const user = getAuthenticatedUser(req);
     const ctx = getCorporateContext(req);
     const query = getValidatedQuery<CorporateOverviewQuery>(req);
@@ -67,42 +67,48 @@ export function createCorporateController(options: CorporateControllerOptions) {
     res.status(200).json(jsendSuccess(result));
   };
 
-  const listTrips: RequestHandler = async (req, res) => {
+  const listTrips: RequestHandler = async (req: Request, res: Response) => {
     const ctx = getCorporateContext(req);
     const query = getValidatedQuery<ListCorporateTripsQuery>(req);
     const result = await tripsService.listTrips(ctx, query);
     res.status(200).json(jsendSuccess(result));
   };
 
-  const getTripDetail: RequestHandler = async (req, res) => {
+  const getTripDetail: RequestHandler = async (req: Request, res: Response) => {
     const ctx = getCorporateContext(req);
     const params = getValidatedParams<CorporateTripParams>(req);
     const result = await tripsService.getTripDetail(ctx, params.reference);
     res.status(200).json(jsendSuccess(result));
   };
 
-  const listStatements: RequestHandler = async (req, res) => {
+  const listStatements: RequestHandler = async (
+    req: Request,
+    res: Response,
+  ) => {
     const ctx = getCorporateContext(req);
     const query = getValidatedQuery<ListCorporateStatementsQuery>(req);
     const result = await statementsService.listStatements(ctx, query);
     res.status(200).json(jsendSuccess(result));
   };
 
-  const getStatementDetail: RequestHandler = async (req, res) => {
+  const getStatementDetail: RequestHandler = async (
+    req: Request,
+    res: Response,
+  ) => {
     const ctx = getCorporateContext(req);
     const params = getValidatedParams<CorporateStatementParams>(req);
     const result = await statementsService.getStatementDetail(ctx, params.id);
     res.status(200).json(jsendSuccess(result));
   };
 
-  const listMembers: RequestHandler = async (req, res) => {
+  const listMembers: RequestHandler = async (req: Request, res: Response) => {
     const ctx = getCorporateContext(req);
     const query = getValidatedQuery<ListCorporateMembersQuery>(req);
     const result = await membersService.listMembers(ctx, query);
     res.status(200).json(jsendSuccess(result));
   };
 
-  const inviteMember: RequestHandler = async (req, res) => {
+  const inviteMember: RequestHandler = async (req: Request, res: Response) => {
     const user = getAuthenticatedUser(req);
     const ctx = getCorporateContext(req);
     const body = getValidatedBody<InviteCorporateMemberBody>(req);
@@ -116,7 +122,7 @@ export function createCorporateController(options: CorporateControllerOptions) {
     res.status(201).json(jsendSuccess(result));
   };
 
-  const resendInvite: RequestHandler = async (req, res) => {
+  const resendInvite: RequestHandler = async (req: Request, res: Response) => {
     const user = getAuthenticatedUser(req);
     const ctx = getCorporateContext(req);
     const params = getValidatedParams<CorporateMemberParams>(req);
@@ -130,14 +136,17 @@ export function createCorporateController(options: CorporateControllerOptions) {
     res.status(200).json(jsendSuccess(result));
   };
 
-  const cancelInvite: RequestHandler = async (req, res) => {
+  const cancelInvite: RequestHandler = async (req: Request, res: Response) => {
     const ctx = getCorporateContext(req);
     const params = getValidatedParams<CorporateMemberParams>(req);
     const result = await invitesService.cancelInvite(ctx, params.memberId);
     res.status(200).json(jsendSuccess(result));
   };
 
-  const changeMemberRole: RequestHandler = async (req, res) => {
+  const changeMemberRole: RequestHandler = async (
+    req: Request,
+    res: Response,
+  ) => {
     const ctx = getCorporateContext(req);
     const params = getValidatedParams<CorporateMemberParams>(req);
     const body = getValidatedBody<ChangeMemberRoleBody>(req);
@@ -149,21 +158,27 @@ export function createCorporateController(options: CorporateControllerOptions) {
     res.status(200).json(jsendSuccess(result));
   };
 
-  const disableMember: RequestHandler = async (req, res) => {
+  const disableMember: RequestHandler = async (req: Request, res: Response) => {
     const ctx = getCorporateContext(req);
     const params = getValidatedParams<CorporateMemberParams>(req);
     const result = await membersService.disableMember(ctx, params.memberId);
     res.status(200).json(jsendSuccess(result));
   };
 
-  const reactivateMember: RequestHandler = async (req, res) => {
+  const reactivateMember: RequestHandler = async (
+    req: Request,
+    res: Response,
+  ) => {
     const ctx = getCorporateContext(req);
     const params = getValidatedParams<CorporateMemberParams>(req);
     const result = await membersService.reactivateMember(ctx, params.memberId);
     res.status(200).json(jsendSuccess(result));
   };
 
-  const acceptInvitation: RequestHandler = async (req, res) => {
+  const acceptInvitation: RequestHandler = async (
+    req: Request,
+    res: Response,
+  ) => {
     const user = getAuthenticatedUser(req);
     const body = getValidatedBody<AcceptCorporateInviteBody>(req);
     const result = await invitesService.acceptInvitation(user.id, body.token);

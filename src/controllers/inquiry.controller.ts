@@ -1,4 +1,4 @@
-import type { RequestHandler } from "express";
+import type { Request, RequestHandler, Response } from "express";
 import { getValidatedBody } from "../middlewares/validate.middleware.js";
 import type { InquiryService } from "../services/inquiry.service.js";
 import { resolveRequestLocale } from "../utils/email-sanitize.js";
@@ -12,7 +12,7 @@ export interface InquiryControllerOptions {
 export function createInquiryController(options: InquiryControllerOptions) {
   const { inquiryService } = options;
 
-  const createInquiry: RequestHandler = async (req, res) => {
+  const createInquiry: RequestHandler = async (req: Request, res: Response) => {
     const body = getValidatedBody<CreateInquiryBody>(req);
     const locale = resolveRequestLocale(
       req.header("Accept-Language"),
