@@ -13,6 +13,7 @@ import type {
 import {
   computeBookingWindow,
   evaluateFleetAvailability,
+  resolveActivePackageForPricing,
   resolveAndValidateVehicleSelection,
   resolveEffectiveScheduledAt,
   VEHICLE_CLASS_CATALOG_SELECT,
@@ -27,6 +28,8 @@ export {
   computeBookingWindow,
   evaluateFleetAvailability,
   intervalsOverlap,
+  MOBILITY_PACKAGE_PRICING_SELECT,
+  resolveActivePackageForPricing,
   resolveAndValidateVehicleSelection,
   resolveEffectiveScheduledAt,
   SCHEDULED_AT_PAST_SKEW_MS,
@@ -139,6 +142,11 @@ export function createBookingQuoteService(
       input.hours,
     );
 
+    const mobilityPackage =
+      input.packageId != null
+        ? await resolveActivePackageForPricing(prisma, input.packageId)
+        : null;
+
     const eligibleClasses = await prisma.vehicleClass.findMany({
       where: {
         isActive: true,
@@ -165,7 +173,7 @@ export function createBookingQuoteService(
           pickupLocation: input.pickupLocation,
           dropoffLocation: input.dropoffLocation,
           hours: input.hours,
-          packageId: input.packageId,
+          mobilityPackage,
           vehicleClass,
           vehicleModel: null,
         });
@@ -181,7 +189,7 @@ export function createBookingQuoteService(
                     pickupLocation: input.pickupLocation,
                     dropoffLocation: input.dropoffLocation,
                     hours: input.hours,
-                    packageId: input.packageId,
+                    mobilityPackage,
                     vehicleClass,
                     vehicleModel: model,
                   });
@@ -229,7 +237,9 @@ export function createBookingQuoteService(
       });
     }
     const resolvedCurrency =
-      distinctCurrencies.values().next().value ?? DEFAULT_CURRENCY;
+      distinctCurrencies.values().next().value ??
+      mobilityPackage?.currency.trim().toUpperCase() ??
+      DEFAULT_CURRENCY;
 
     const hasAnyAvailable = classes.some((item) => item.available);
     const resultStatus = hasAnyAvailable ? "ready" : "empty";
@@ -243,8 +253,8 @@ export function createBookingQuoteService(
     return {
       resultStatus,
       emptyReason,
-      pricingKind: input.packageId != null ? "fixedPackage" : "customQuote",
-      packageId: input.packageId ?? null,
+      pricingKind: mobilityPackage != null ? "fixedPackage" : "customQuote",
+      packageId: mobilityPackage?.slug ?? null,
       currency: resolvedCurrency,
       service: input.service,
       timing: input.timing,

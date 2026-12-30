@@ -9,16 +9,9 @@ export const PAYMENT_SIMULATE_OUTCOMES = [
   "failure",
   "cancellation",
 ] as const;
-export const PACKAGE_IDS = [
-  "pyramids",
-  "coast",
-  "settlement",
-  "alexandria",
-  "october",
-  "ramses",
-] as const;
+export const PACKAGE_SLUG_REGEX = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
-export type PackageId = (typeof PACKAGE_IDS)[number];
+export type PackageId = string;
 
 export const MAX_BOOKING_HOURS = 72;
 export const MAX_PASSENGERS = 50;
@@ -65,7 +58,14 @@ const bookingTripFieldsShape = {
     .int("Luggage must be a whole number")
     .min(0, "Luggage cannot be negative")
     .max(MAX_LUGGAGE, `Luggage cannot exceed ${MAX_LUGGAGE}`),
-  packageId: z.enum(PACKAGE_IDS).nullable().optional(),
+  packageId: z
+    .string()
+    .trim()
+    .min(1, "Package identifier cannot be empty")
+    .max(64, "Package identifier is too long")
+    .regex(PACKAGE_SLUG_REGEX, "Package identifier format is invalid")
+    .nullable()
+    .optional(),
 };
 
 type BookingTripFieldsInput = {

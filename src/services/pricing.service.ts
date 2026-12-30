@@ -4,26 +4,14 @@ import type {
   PricingKind,
 } from "../generated/prisma/enums.js";
 import { AppError } from "../utils/app-error.js";
-import type { PackageId } from "../validators/booking.validator.js";
 
 export const DEFAULT_CURRENCY = "USD" as const;
-export const ON_DEMAND_PREMIUM_CENTS = 1500;
-export const EXECUTIVE_SEDAN_BASELINE_CENTS = 8500;
 
-export const FIXED_PACKAGE_BASE_FARE_CENTS: Record<PackageId, number> = {
-  pyramids: 12000,
-  coast: 24000,
-  settlement: 12000,
-  alexandria: 21000,
-  october: 12000,
-  ramses: 12000,
-};
-
-export const PACKAGE_CLASS_SUPPLEMENT_CENTS: Record<string, number> = {
-  "executive-sedan": 0,
-  "luxury-sedan": 5500,
-  "executive-suv": 7000,
-};
+export interface ResolvedMobilityPackage {
+  slug: string;
+  baseFareCents: number;
+  currency: string;
+}
 
 export interface FareBreakdown {
   baseCents: number;
@@ -36,7 +24,7 @@ export interface FareBreakdown {
 
 export interface CalculatedFare {
   pricingKind: PricingKind;
-  packageId: PackageId | null;
+  packageId: string | null;
   currency: string;
   fareCents: number;
   breakdown: FareBreakdown;
@@ -48,11 +36,13 @@ export interface CalculateVehicleFareInput {
   pickupLocation: string;
   dropoffLocation?: string | null;
   hours?: number | null;
-  packageId?: PackageId | null;
+  mobilityPackage?: ResolvedMobilityPackage | null;
   vehicleClass: {
     slug: string;
     baseFareCents: number;
     hourlyRateCents: number;
+    packageSupplementCents: number;
+    onDemandPremiumCents: number;
     currency: string;
   };
   vehicleModel?: {
@@ -76,43 +66,44 @@ export function computeRouteFactorCents(
   return (10 + (hash % 45)) * 100;
 }
 
-export function getPackageSupplementCents(
-  vehicleClassSlug: string,
-  baseFareCents: number,
-): number {
-  if (Object.hasOwn(PACKAGE_CLASS_SUPPLEMENT_CENTS, vehicleClassSlug)) {
-    return PACKAGE_CLASS_SUPPLEMENT_CENTS[vehicleClassSlug]!;
-  }
-  return Math.max(0, baseFareCents - EXECUTIVE_SEDAN_BASELINE_CENTS);
-}
-
 /**
  * Pure server-side fare calculator operating strictly in integer cents.
+ * Receives authoritative DB-loaded vehicle class and optional mobility package rows.
  */
 export function calculateVehicleFare(
   input: CalculateVehicleFareInput,
 ): CalculatedFare {
+  const classCurrency =
+    input.vehicleClass.currency.trim().toUpperCase() || DEFAULT_CURRENCY;
+
   const onDemandPremiumCents =
-    input.timing === "onDemand" ? ON_DEMAND_PREMIUM_CENTS : 0;
+    input.timing === "onDemand" ? input.vehicleClass.onDemandPremiumCents : 0;
   const modelDeltaCents =
     input.timing === "scheduled" && input.vehicleModel
       ? input.vehicleModel.priceDeltaCents
       : 0;
 
   let pricingKind: PricingKind;
-  let packageId: PackageId | null = null;
+  let packageId: string | null = null;
   let baseCents: number;
   let routeFactorCents = 0;
   let packageSupplementCents = 0;
 
-  if (input.packageId != null) {
+  if (input.mobilityPackage != null) {
+    const packageCurrency =
+      input.mobilityPackage.currency.trim().toUpperCase() || DEFAULT_CURRENCY;
+    if (packageCurrency !== classCurrency) {
+      throw new AppError({
+        statusCode: 500,
+        jsendStatus: "error",
+        code: "MIXED_CATALOG_CURRENCIES",
+        message: "Mobility package currency does not match vehicle class",
+      });
+    }
     pricingKind = "fixedPackage";
-    packageId = input.packageId;
-    baseCents = FIXED_PACKAGE_BASE_FARE_CENTS[input.packageId];
-    packageSupplementCents = getPackageSupplementCents(
-      input.vehicleClass.slug,
-      input.vehicleClass.baseFareCents,
-    );
+    packageId = input.mobilityPackage.slug;
+    baseCents = input.mobilityPackage.baseFareCents;
+    packageSupplementCents = input.vehicleClass.packageSupplementCents;
   } else if (input.service === "hourly") {
     if (
       typeof input.hours !== "number" ||
@@ -155,7 +146,7 @@ export function calculateVehicleFare(
   return {
     pricingKind,
     packageId,
-    currency: input.vehicleClass.currency.trim() || DEFAULT_CURRENCY,
+    currency: classCurrency,
     fareCents: totalCents,
     breakdown: {
       baseCents,
