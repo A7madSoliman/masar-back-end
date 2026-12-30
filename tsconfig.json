@@ -18,6 +18,7 @@
     "noEmit": true
   },
   "include": [
+    "api/**/*.ts",
     "src/**/*.ts",
     "prisma/**/*.ts",
     "tests/**/*.ts",
