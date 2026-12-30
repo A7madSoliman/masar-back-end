@@ -43,6 +43,7 @@ export interface AuthRouterOptions {
   otpResendCooldownMs?: number;
   googleClientId?: string;
   verifyGoogleIdToken?: GoogleIdTokenVerifier;
+  protectedDemoEmails?: ReadonlySet<string>;
 }
 
 export function createAuthRouter(options: AuthRouterOptions = {}): Router {
@@ -63,6 +64,7 @@ export function createAuthRouter(options: AuthRouterOptions = {}): Router {
     otpResendCooldownMs: options.otpResendCooldownMs,
     googleClientId: options.googleClientId,
     verifyGoogleIdToken: options.verifyGoogleIdToken,
+    protectedDemoEmails: options.protectedDemoEmails,
   });
 
   const controller = createAuthController({

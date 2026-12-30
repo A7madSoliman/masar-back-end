@@ -9,6 +9,10 @@ import {
   hashCorporateInviteToken,
 } from "../utils/crypto.js";
 import {
+  createDemoAccountRestrictedError,
+  isProtectedDemoEmail,
+} from "../utils/demo-account.js";
+import {
   INVITE_TOKEN_REGEX,
   type InviteCorporateMemberBody,
 } from "../validators/corporate.validator.js";
@@ -46,6 +50,7 @@ export interface CorporateInvitesServiceOptions {
   inviteDispatcher?: CorporateInviteDispatcher;
   mailTransport?: MailTransport;
   frontendOrigin?: string;
+  protectedDemoEmails?: ReadonlySet<string>;
 }
 
 function createInvalidInviteError(): AppError {
@@ -88,6 +93,8 @@ export function createCorporateInvitesService(
   const inviteTtlMs = options.inviteTtlMs ?? DEFAULT_INVITE_TTL_MS;
   const inviteResendCooldownMs =
     options.inviteResendCooldownMs ?? DEFAULT_INVITE_RESEND_COOLDOWN_MS;
+  const protectedDemoEmails =
+    options.protectedDemoEmails ?? env.PROTECTED_DEMO_EMAILS;
   const inviteDispatcher =
     options.inviteDispatcher ??
     createDefaultCorporateInviteDispatcher(nodeEnv, {
@@ -117,11 +124,26 @@ export function createCorporateInvitesService(
     ctx: CorporateContext,
     actorUserId: string,
     input: InviteCorporateMemberBody,
-    opts?: { locale?: SupportedEmailLocale },
+    opts?: { locale?: SupportedEmailLocale; actorEmail?: string },
   ): Promise<{
     member: CorporateMemberDto;
     summary: CorporateMemberSummaryDto;
   }> {
+    if (
+      isProtectedDemoEmail(ctx.invitedEmail, protectedDemoEmails) ||
+      isProtectedDemoEmail(opts?.actorEmail, protectedDemoEmails)
+    ) {
+      throw createDemoAccountRestrictedError(
+        "Sending corporate invitations is disabled for the shared portfolio demo account",
+      );
+    }
+
+    if (isProtectedDemoEmail(input.email, protectedDemoEmails)) {
+      throw createDemoAccountRestrictedError(
+        "Sending corporate invitations to a protected portfolio demo account is not permitted",
+      );
+    }
+
     const result = await prisma.$transaction(async (tx) => {
       const { organizationName } = await lockOrgAndVerifyAdmin(tx, ctx);
       const now = getNow();
@@ -206,11 +228,26 @@ export function createCorporateInvitesService(
     ctx: CorporateContext,
     actorUserId: string,
     memberId: string,
-    opts?: { locale?: SupportedEmailLocale },
+    opts?: { locale?: SupportedEmailLocale; actorEmail?: string },
   ): Promise<{ member: CorporateMemberDto; expiresAt: string }> {
+    if (
+      isProtectedDemoEmail(ctx.invitedEmail, protectedDemoEmails) ||
+      isProtectedDemoEmail(opts?.actorEmail, protectedDemoEmails)
+    ) {
+      throw createDemoAccountRestrictedError(
+        "Resending corporate invitations is disabled for the shared portfolio demo account",
+      );
+    }
+
     const result = await prisma.$transaction(async (tx) => {
       const { organizationName } = await lockOrgAndVerifyAdmin(tx, ctx);
       const member = await lockMemberInOrg(tx, ctx.organizationId, memberId);
+
+      if (isProtectedDemoEmail(member.invitedEmail, protectedDemoEmails)) {
+        throw createDemoAccountRestrictedError(
+          "Resending corporate invitations to a protected portfolio demo account is not permitted",
+        );
+      }
 
       if (member.status !== "pending") {
         throw createInvalidTransitionError(

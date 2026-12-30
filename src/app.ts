@@ -30,6 +30,7 @@ export interface CreateAppOptions {
   frontendOrigin?: string;
   trustProxy?: TrustProxySetting;
   enableRateLimit?: boolean;
+  protectedDemoEmails?: ReadonlySet<string>;
   rateLimit?: {
     windowMs?: number;
     baselineLimit?: number;
@@ -86,6 +87,8 @@ export function createApp(options: CreateAppOptions = {}): Express {
   const isProduction = nodeEnv === "production";
   const allowedOrigin = options.frontendOrigin ?? env.FRONTEND_ORIGIN;
   const shouldEnableRateLimit = options.enableRateLimit ?? nodeEnv !== "test";
+  const protectedDemoEmails =
+    options.protectedDemoEmails ?? env.PROTECTED_DEMO_EMAILS;
   const mailTransport =
     options.mail?.transport ??
     createDefaultMailTransport({ ...env, NODE_ENV: nodeEnv });
@@ -153,6 +156,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
       otpResendCooldownMs: options.auth?.otpResendCooldownMs,
       googleClientId: options.auth?.googleClientId,
       verifyGoogleIdToken: options.auth?.verifyGoogleIdToken,
+      protectedDemoEmails,
     }),
   );
   app.use("/api/v1/packages", createPackagesRouter());
@@ -185,6 +189,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
       cookieName: options.auth?.cookieName,
       jwtSecret: options.auth?.jwtSecret,
       jwtExpiresIn: options.auth?.jwtExpiresIn,
+      protectedDemoEmails,
     }),
   );
 
@@ -207,6 +212,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
       inviteDispatcher: options.corporate?.inviteDispatcher,
       mailTransport,
       frontendOrigin: allowedOrigin,
+      protectedDemoEmails,
     }),
   );
 

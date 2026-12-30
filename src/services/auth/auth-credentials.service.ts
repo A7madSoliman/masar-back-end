@@ -2,6 +2,10 @@ import type { Env } from "../../config/env.js";
 import { prisma } from "../../config/prisma.js";
 import { AppError } from "../../utils/app-error.js";
 import {
+  createDemoAccountRestrictedError,
+  isProtectedDemoEmail,
+} from "../../utils/demo-account.js";
+import {
   generateOtpCode,
   hashOtpCode,
   hashPassword,
@@ -26,6 +30,7 @@ export interface AuthCredentialsActionsOptions {
   jwtExpiresIn: string;
   otpPepper: string;
   otpDispatcher: OtpDispatcher;
+  protectedDemoEmails?: ReadonlySet<string>;
 }
 
 export function createAuthCredentialsActions(
@@ -33,11 +38,18 @@ export function createAuthCredentialsActions(
 ) {
   const { nodeEnv, jwtSecret, jwtExpiresIn, otpPepper, otpDispatcher } =
     options;
+  const protectedDemoEmails = options.protectedDemoEmails ?? new Set<string>();
 
   async function signup(
     input: SignupBody,
     options?: { locale?: SupportedEmailLocale },
   ): Promise<AuthSessionResult> {
+    if (isProtectedDemoEmail(input.email, protectedDemoEmails)) {
+      throw createDemoAccountRestrictedError(
+        "Signing up with a protected portfolio demo email is not permitted",
+      );
+    }
+
     // Documented product UX tradeoff: returning 409 EMAIL_ALREADY_EXISTS is retained
     // for FE-INT-01 signup guidance and mitigated by IP + per-email rate limiting.
     const existing = await prisma.user.findUnique({
@@ -173,6 +185,18 @@ export function createAuthCredentialsActions(
   }
 
   async function logout(userId: string): Promise<void> {
+    if (protectedDemoEmails.size > 0) {
+      const user = await prisma.user.findUnique({
+        where: { id: userId },
+        select: { email: true },
+      });
+      if (isProtectedDemoEmail(user?.email, protectedDemoEmails)) {
+        // Skip tokenVersion increment for shared demo accounts so one visitor
+        // signing out only clears their own cookie without kicking out others.
+        return;
+      }
+    }
+
     await prisma.user.updateMany({
       where: { id: userId },
       data: { tokenVersion: { increment: 1 } },

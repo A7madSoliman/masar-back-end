@@ -23,6 +23,7 @@ export interface AccountRouterOptions {
   enableRateLimit?: boolean;
   authMutationLimit?: number;
   rateLimitWindowMs?: number;
+  protectedDemoEmails?: ReadonlySet<string>;
 }
 
 export function createAccountRouter(
@@ -39,6 +40,7 @@ export function createAccountRouter(
     nodeEnv,
     jwtSecret,
     jwtExpiresIn,
+    protectedDemoEmails: options.protectedDemoEmails,
   });
 
   const controller = createAccountController({

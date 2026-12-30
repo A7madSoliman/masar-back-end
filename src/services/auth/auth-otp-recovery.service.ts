@@ -2,6 +2,10 @@ import type { Env } from "../../config/env.js";
 import { prisma } from "../../config/prisma.js";
 import { AppError } from "../../utils/app-error.js";
 import {
+  createDemoAccountRestrictedError,
+  isProtectedDemoEmail,
+} from "../../utils/demo-account.js";
+import {
   generateOtpCode,
   hashOtpCode,
   hashPassword,
@@ -27,12 +31,14 @@ export interface AuthOtpRecoveryActionsOptions {
   otpPepper: string;
   otpDispatcher: OtpDispatcher;
   otpResendCooldownMs: number;
+  protectedDemoEmails?: ReadonlySet<string>;
 }
 
 export function createAuthOtpRecoveryActions(
   options: AuthOtpRecoveryActionsOptions,
 ) {
   const { nodeEnv, otpPepper, otpDispatcher, otpResendCooldownMs } = options;
+  const protectedDemoEmails = options.protectedDemoEmails ?? new Set<string>();
 
   async function dispatchOtp(
     payload: Parameters<OtpDispatcher>[0],
@@ -67,6 +73,12 @@ export function createAuthOtpRecoveryActions(
           code: "UNAUTHORIZED",
           message: "Authentication required",
         });
+      }
+
+      if (isProtectedDemoEmail(user.email, protectedDemoEmails)) {
+        throw createDemoAccountRestrictedError(
+          "Email verification resend is disabled for the shared portfolio demo account",
+        );
       }
 
       if (user.email_verified_at !== null) {
@@ -285,6 +297,11 @@ export function createAuthOtpRecoveryActions(
         "If an account with that email exists, a password reset code has been sent.",
     };
 
+    if (isProtectedDemoEmail(email, protectedDemoEmails)) {
+      // Return the identical generic 200 without creating tokens or calling SMTP.
+      return genericResponse;
+    }
+
     const dispatchPayload = await prisma.$transaction(async (tx) => {
       const lockedUsers = await tx.$queryRaw<
         Array<{ id: string; email: string }>
@@ -364,6 +381,12 @@ export function createAuthOtpRecoveryActions(
   async function resetPassword(
     input: ResetPasswordBody,
   ): Promise<{ message: string }> {
+    if (isProtectedDemoEmail(input.email, protectedDemoEmails)) {
+      throw createDemoAccountRestrictedError(
+        "Password reset is disabled for the shared portfolio demo account",
+      );
+    }
+
     const lookupNow = new Date();
     const token = await prisma.verificationToken.findFirst({
       where: {

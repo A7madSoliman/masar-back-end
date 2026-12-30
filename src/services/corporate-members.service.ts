@@ -1,8 +1,13 @@
+import { env } from "../config/env.js";
 import { prisma } from "../config/prisma.js";
 import type { Prisma } from "../generated/prisma/client.js";
 import type { CorporateRole, MemberStatus } from "../generated/prisma/enums.js";
 import type { CorporateContext } from "../types/express.js";
 import { AppError } from "../utils/app-error.js";
+import {
+  createDemoAccountRestrictedError,
+  isProtectedDemoEmail,
+} from "../utils/demo-account.js";
 import type { ListCorporateMembersQuery } from "../validators/corporate.validator.js";
 import type { PaginationMetaDto } from "../utils/pagination.js";
 import { buildPaginationMeta } from "./corporate-trip-mapper.js";
@@ -223,7 +228,15 @@ export async function lockMemberInOrg(
   return member;
 }
 
-export function createCorporateMembersService() {
+export interface CorporateMembersServiceOptions {
+  protectedDemoEmails?: ReadonlySet<string>;
+}
+
+export function createCorporateMembersService(
+  options: CorporateMembersServiceOptions = {},
+) {
+  const protectedDemoEmails =
+    options.protectedDemoEmails ?? env.PROTECTED_DEMO_EMAILS;
   async function listMembers(
     ctx: CorporateContext,
     query: ListCorporateMembersQuery,
@@ -300,6 +313,12 @@ export function createCorporateMembersService() {
       await lockOrgAndVerifyAdmin(tx, ctx);
       const member = await lockMemberInOrg(tx, ctx.organizationId, memberId);
 
+      if (isProtectedDemoEmail(member.invitedEmail, protectedDemoEmails)) {
+        throw createDemoAccountRestrictedError(
+          "Role changes are disabled for the shared portfolio demo administrator",
+        );
+      }
+
       if (member.status !== "active") {
         throw createInvalidTransitionError(
           "Only active members can have their role changed",
@@ -352,6 +371,12 @@ export function createCorporateMembersService() {
       await lockOrgAndVerifyAdmin(tx, ctx);
       const member = await lockMemberInOrg(tx, ctx.organizationId, memberId);
 
+      if (isProtectedDemoEmail(member.invitedEmail, protectedDemoEmails)) {
+        throw createDemoAccountRestrictedError(
+          "Disabling the shared portfolio demo administrator is not permitted",
+        );
+      }
+
       if (member.status !== "active") {
         throw createInvalidTransitionError(
           "Only active members can be disabled",
@@ -401,6 +426,12 @@ export function createCorporateMembersService() {
     return prisma.$transaction(async (tx) => {
       await lockOrgAndVerifyAdmin(tx, ctx);
       const member = await lockMemberInOrg(tx, ctx.organizationId, memberId);
+
+      if (isProtectedDemoEmail(member.invitedEmail, protectedDemoEmails)) {
+        throw createDemoAccountRestrictedError(
+          "Membership status changes are disabled for the shared portfolio demo account",
+        );
+      }
 
       if (member.status !== "disabled" || member.userId === null) {
         throw createInvalidTransitionError(
