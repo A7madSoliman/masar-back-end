@@ -78,6 +78,7 @@ export function createAuthService(options: AuthServiceOptions = {}) {
       jwtExpiresIn,
       googleClientId,
       verifyGoogleIdToken,
+      protectedDemoEmails,
     }),
   };
 }

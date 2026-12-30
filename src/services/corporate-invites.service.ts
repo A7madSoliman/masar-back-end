@@ -138,6 +138,12 @@ export function createCorporateInvitesService(
       );
     }
 
+    if (isProtectedDemoEmail(input.email, protectedDemoEmails)) {
+      throw createDemoAccountRestrictedError(
+        "Sending corporate invitations to a protected portfolio demo account is not permitted",
+      );
+    }
+
     const result = await prisma.$transaction(async (tx) => {
       const { organizationName } = await lockOrgAndVerifyAdmin(tx, ctx);
       const now = getNow();
@@ -236,6 +242,12 @@ export function createCorporateInvitesService(
     const result = await prisma.$transaction(async (tx) => {
       const { organizationName } = await lockOrgAndVerifyAdmin(tx, ctx);
       const member = await lockMemberInOrg(tx, ctx.organizationId, memberId);
+
+      if (isProtectedDemoEmail(member.invitedEmail, protectedDemoEmails)) {
+        throw createDemoAccountRestrictedError(
+          "Resending corporate invitations to a protected portfolio demo account is not permitted",
+        );
+      }
 
       if (member.status !== "pending") {
         throw createInvalidTransitionError(

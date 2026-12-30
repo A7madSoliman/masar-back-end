@@ -47,6 +47,11 @@ const DISALLOWED_PASSWORDS = new Set([
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+const SHOWCASE_TX_OPTIONS = {
+  maxWait: 10_000,
+  timeout: 30_000,
+} as const;
+
 export interface ShowcaseOwnerConfig {
   readonly email: string;
   readonly password?: string;
@@ -147,7 +152,7 @@ export function resolveShowcaseSeedConfig(
     ? "reset-public"
     : "seed";
 
-  if (envObj.ALLOW_PRODUCTION_SHOWCASE_SEED?.trim() !== "true") {
+  if (envObj.ALLOW_PRODUCTION_SHOWCASE_SEED !== "true") {
     throw new Error(
       'Refusing to run showcase seed: set ALLOW_PRODUCTION_SHOWCASE_SEED="true" explicitly to opt in.',
     );
@@ -368,24 +373,65 @@ async function syncReferenceCounterScope(
 }
 
 async function ensureShowcaseTrips(
-  prisma: PrismaClient,
+  tx: Prisma.TransactionClient,
   catalog: CatalogLookup,
   blueprints: readonly ShowcaseTripBlueprint[],
 ): Promise<{ created: number; reused: number }> {
   let created = 0;
   let reused = 0;
 
+  const pendingToCreate: Array<{
+    item: ShowcaseTripBlueprint;
+    vehicleClass: { id: string; nameEn: string };
+    vehicleModel: {
+      id: string;
+      displayName: string;
+      vehicleClassId: string;
+    } | null;
+  }> = [];
+
   for (const item of blueprints) {
-    const existingPayment = await prisma.payment.findUnique({
+    const existingPayment = await tx.payment.findUnique({
       where: { idempotencyKey: item.idempotencyKey },
       select: {
         id: true,
         tripId: true,
+        trip: {
+          select: {
+            id: true,
+            organizationId: true,
+            userId: true,
+            scope: true,
+          },
+        },
         receipt: { select: { id: true } },
       },
     });
 
-    if (existingPayment?.tripId && existingPayment.receipt) {
+    if (existingPayment) {
+      if (!existingPayment.trip || !existingPayment.receipt) {
+        const missingParts = [
+          !existingPayment.trip ? "trip" : null,
+          !existingPayment.receipt ? "receipt" : null,
+        ]
+          .filter((part): part is string => part !== null)
+          .join(" and ");
+        throw new Error(
+          `Showcase payment idempotencyKey collision ("${item.idempotencyKey}"): existing payment ${existingPayment.id} is orphaned (missing linked ${missingParts}).`,
+        );
+      }
+
+      const { trip } = existingPayment;
+      if (
+        trip.organizationId !== item.organizationId ||
+        trip.userId !== item.userId ||
+        trip.scope !== item.scope
+      ) {
+        throw new Error(
+          `Showcase payment idempotencyKey collision ("${item.idempotencyKey}"): existing trip ${trip.id} belongs to foreign scope/org/user (found scope=${trip.scope}, org=${trip.organizationId ?? "null"}, user=${trip.userId ?? "null"}; expected scope=${item.scope}, org=${item.organizationId ?? "null"}, user=${item.userId}).`,
+        );
+      }
+
       reused += 1;
       continue;
     }
@@ -398,7 +444,7 @@ async function ensureShowcaseTrips(
     }
 
     const vehicleModel = item.vehicleModelSlug
-      ? catalog.modelsBySlug.get(item.vehicleModelSlug)
+      ? (catalog.modelsBySlug.get(item.vehicleModelSlug) ?? null)
       : null;
     if (item.vehicleModelSlug && !vehicleModel) {
       throw new Error(
@@ -416,130 +462,158 @@ async function ensureShowcaseTrips(
       );
     }
 
-    await prisma.$transaction(async (tx) => {
-      // Preflight sync + atomic counter allocation in exact checkout lock order (trip -> receipt).
-      await syncReferenceCounterScope(tx, "trip", item.bookedAt);
-      await syncReferenceCounterScope(tx, "receipt", item.bookedAt);
+    pendingToCreate.push({ item, vehicleClass, vehicleModel });
+  }
 
-      const tripSequence = await incrementReferenceCounter(
-        tx,
-        tripReferenceCounterScope(item.bookedAt),
+  if (pendingToCreate.length === 0) {
+    return { created: 0, reused };
+  }
+
+  // Preflight-sync all required reference_counters scopes in deterministic lock order
+  // (sorted trip:* scopes first, then sorted receipt:* scopes) to avoid lock-order inversions.
+  const tripScopesToSync = new Map<string, Date>();
+  const receiptScopesToSync = new Map<string, Date>();
+  for (const { item } of pendingToCreate) {
+    const tripScope = tripReferenceCounterScope(item.bookedAt);
+    if (!tripScopesToSync.has(tripScope)) {
+      tripScopesToSync.set(tripScope, item.bookedAt);
+    }
+    const receiptScope = receiptReferenceCounterScope(item.bookedAt);
+    if (!receiptScopesToSync.has(receiptScope)) {
+      receiptScopesToSync.set(receiptScope, item.bookedAt);
+    }
+  }
+
+  for (const scope of Array.from(tripScopesToSync.keys()).sort()) {
+    await syncReferenceCounterScope(tx, "trip", tripScopesToSync.get(scope)!);
+  }
+  for (const scope of Array.from(receiptScopesToSync.keys()).sort()) {
+    await syncReferenceCounterScope(
+      tx,
+      "receipt",
+      receiptScopesToSync.get(scope)!,
+    );
+  }
+
+  for (const { item, vehicleClass, vehicleModel } of pendingToCreate) {
+    const tripSequence = await incrementReferenceCounter(
+      tx,
+      tripReferenceCounterScope(item.bookedAt),
+    );
+    if (tripSequence > MAX_REFERENCE_SEQUENCE) {
+      throw new Error(
+        `Trip reference sequence exhausted for ${formatUtcDateStamp(item.bookedAt)}`,
       );
-      if (tripSequence > MAX_REFERENCE_SEQUENCE) {
-        throw new Error(
-          `Trip reference sequence exhausted for ${formatUtcDateStamp(item.bookedAt)}`,
-        );
-      }
+    }
 
-      const receiptSequence = await incrementReferenceCounter(
-        tx,
-        receiptReferenceCounterScope(item.bookedAt),
+    const receiptSequence = await incrementReferenceCounter(
+      tx,
+      receiptReferenceCounterScope(item.bookedAt),
+    );
+    if (receiptSequence > MAX_REFERENCE_SEQUENCE) {
+      throw new Error(
+        `Receipt reference sequence exhausted for ${formatUtcMonthStamp(item.bookedAt)}`,
       );
-      if (receiptSequence > MAX_REFERENCE_SEQUENCE) {
-        throw new Error(
-          `Receipt reference sequence exhausted for ${formatUtcMonthStamp(item.bookedAt)}`,
-        );
-      }
+    }
 
-      const tripReference = formatTripReference(item.bookedAt, tripSequence);
-      const receiptReference = formatReceiptReference(
-        item.bookedAt,
-        receiptSequence,
-      );
+    const tripReference = formatTripReference(item.bookedAt, tripSequence);
+    const receiptReference = formatReceiptReference(
+      item.bookedAt,
+      receiptSequence,
+    );
 
-      const trip = await tx.trip.create({
-        data: {
-          reference: tripReference,
+    const trip = await tx.trip.create({
+      data: {
+        reference: tripReference,
+        scope: item.scope,
+        bookingHoldId: null,
+        userId: item.userId,
+        organizationId: item.organizationId,
+        requesterMemberId: item.requesterMemberId,
+        requesterNameSnapshot: item.requesterNameSnapshot,
+        service: item.service,
+        timing: item.timing,
+        status: item.status,
+        paymentStatus: "paid",
+        pickupLocation: item.pickupLocation,
+        dropoffLocation: item.dropoffLocation,
+        hours: item.hours,
+        scheduledAt: item.scheduledAt,
+        bookedAt: item.bookedAt,
+        vehicleClassId: vehicleClass.id,
+        vehicleModelId: vehicleModel?.id ?? null,
+        vehicleClassSlug: item.vehicleClassSlug,
+        vehicleClassNameSnapshot: vehicleClass.nameEn,
+        vehicleModelSnapshot: vehicleModel?.displayName ?? null,
+        pricingKind: item.pricingKind,
+        packageId: item.packageSlug,
+        fareCents: item.fareCents,
+        currency: "USD",
+        contactName: item.contactName,
+        contactEmail: item.contactEmail,
+        contactPhone: item.contactPhone,
+        passengerName: item.passengerName,
+        passengerPhone: null,
+        isAirportPickup: item.isAirportPickup,
+        flightNumber: item.flightNumber,
+      },
+      select: { id: true },
+    });
+
+    const payment = await tx.payment.create({
+      data: {
+        tripId: trip.id,
+        bookingHoldId: null,
+        idempotencyKey: item.idempotencyKey,
+        amountCents: item.fareCents,
+        currency: "USD",
+        status: "succeeded",
+        provider: "simulated",
+        providerReference: `sim_${tripReference}`,
+        paidAt: item.bookedAt,
+      },
+      select: { id: true, providerReference: true },
+    });
+
+    await tx.receipt.create({
+      data: {
+        tripId: trip.id,
+        paymentId: payment.id,
+        receiptReference,
+        amountCents: item.fareCents,
+        currency: "USD",
+        issuedAt: item.bookedAt,
+        snapshotJson: {
+          tripReference,
+          receiptReference,
           scope: item.scope,
-          bookingHoldId: null,
-          userId: item.userId,
-          organizationId: item.organizationId,
-          requesterMemberId: item.requesterMemberId,
-          requesterNameSnapshot: item.requesterNameSnapshot,
-          service: item.service,
-          timing: item.timing,
-          status: item.status,
-          paymentStatus: "paid",
-          pickupLocation: item.pickupLocation,
-          dropoffLocation: item.dropoffLocation,
-          hours: item.hours,
-          scheduledAt: item.scheduledAt,
-          bookedAt: item.bookedAt,
-          vehicleClassId: vehicleClass.id,
-          vehicleModelId: vehicleModel?.id ?? null,
-          vehicleClassSlug: item.vehicleClassSlug,
-          vehicleClassNameSnapshot: vehicleClass.nameEn,
-          vehicleModelSnapshot: vehicleModel?.displayName ?? null,
-          pricingKind: item.pricingKind,
-          packageId: item.packageSlug,
-          fareCents: item.fareCents,
-          currency: "USD",
+          organizationName: item.organizationName,
+          requesterName: item.requesterNameSnapshot,
+          passengerName: item.passengerName,
           contactName: item.contactName,
           contactEmail: item.contactEmail,
           contactPhone: item.contactPhone,
-          passengerName: item.passengerName,
-          passengerPhone: null,
-          isAirportPickup: item.isAirportPickup,
-          flightNumber: item.flightNumber,
-        },
-        select: { id: true },
-      });
-
-      const payment = await tx.payment.create({
-        data: {
-          tripId: trip.id,
-          bookingHoldId: null,
-          idempotencyKey: item.idempotencyKey,
+          pickupLocation: item.pickupLocation,
+          dropoffLocation: item.dropoffLocation,
+          hours: item.hours,
+          service: item.service,
+          timing: item.timing,
+          scheduledAt: item.scheduledAt.toISOString(),
+          bookedAt: item.bookedAt.toISOString(),
+          vehicleClass: vehicleClass.nameEn,
+          vehicleClassSlug: item.vehicleClassSlug,
+          vehicleModel: vehicleModel?.displayName ?? null,
+          pricingKind: item.pricingKind,
+          packageId: item.packageSlug,
           amountCents: item.fareCents,
           currency: "USD",
-          status: "succeeded",
+          paymentStatus: "paid",
           provider: "simulated",
-          providerReference: `sim_${tripReference}`,
-          paidAt: item.bookedAt,
+          providerReference: payment.providerReference,
+          cardBrand: item.cardBrand,
+          cardLast4: item.cardLast4,
         },
-        select: { id: true, providerReference: true },
-      });
-
-      await tx.receipt.create({
-        data: {
-          tripId: trip.id,
-          paymentId: payment.id,
-          receiptReference,
-          amountCents: item.fareCents,
-          currency: "USD",
-          issuedAt: item.bookedAt,
-          snapshotJson: {
-            tripReference,
-            receiptReference,
-            scope: item.scope,
-            organizationName: item.organizationName,
-            requesterName: item.requesterNameSnapshot,
-            passengerName: item.passengerName,
-            contactName: item.contactName,
-            contactEmail: item.contactEmail,
-            contactPhone: item.contactPhone,
-            pickupLocation: item.pickupLocation,
-            dropoffLocation: item.dropoffLocation,
-            hours: item.hours,
-            service: item.service,
-            timing: item.timing,
-            scheduledAt: item.scheduledAt.toISOString(),
-            bookedAt: item.bookedAt.toISOString(),
-            vehicleClass: vehicleClass.nameEn,
-            vehicleClassSlug: item.vehicleClassSlug,
-            vehicleModel: vehicleModel?.displayName ?? null,
-            pricingKind: item.pricingKind,
-            packageId: item.packageSlug,
-            amountCents: item.fareCents,
-            currency: "USD",
-            paymentStatus: "paid",
-            provider: "simulated",
-            providerReference: payment.providerReference,
-            cardBrand: item.cardBrand,
-            cardLast4: item.cardLast4,
-          },
-        },
-      });
+      },
     });
 
     created += 1;
@@ -549,7 +623,7 @@ async function ensureShowcaseTrips(
 }
 
 async function upsertSyntheticEmployees(
-  prisma: PrismaClient,
+  tx: Prisma.TransactionClient,
   orgId: string,
   adminUserId: string,
   employees: readonly SyntheticEmployeeSeed[],
@@ -570,7 +644,7 @@ async function upsertSyntheticEmployees(
 
     if (employee.userId !== null) {
       // Synthetic showcase employees intentionally have passwordHash: null so they cannot log in.
-      const user = await prisma.user.upsert({
+      const user = await tx.user.upsert({
         where: { email: employee.email },
         update: {
           fullName: employee.fullName,
@@ -592,7 +666,7 @@ async function upsertSyntheticEmployees(
       resolvedUserId = user.id;
     }
 
-    const member = await prisma.organizationMember.upsert({
+    const member = await tx.organizationMember.upsert({
       where: {
         organizationId_invitedEmail: {
           organizationId: orgId,
@@ -635,7 +709,7 @@ async function upsertSyntheticEmployees(
 }
 
 async function seedPublicShowcaseOrg(
-  prisma: PrismaClient,
+  tx: Prisma.TransactionClient,
   catalog: CatalogLookup,
   demoPasswordHash: string,
   now: Date,
@@ -648,7 +722,7 @@ async function seedPublicShowcaseOrg(
 }> {
   const timeline = buildShowcaseTimeline(now);
 
-  const org = await prisma.organization.upsert({
+  const org = await tx.organization.upsert({
     where: { id: SHOWCASE_PUBLIC_IDS.org },
     update: {
       name: PUBLIC_DEMO_ORG_NAME,
@@ -662,7 +736,7 @@ async function seedPublicShowcaseOrg(
     select: { id: true },
   });
 
-  const adminUser = await prisma.user.upsert({
+  const adminUser = await tx.user.upsert({
     where: { email: PUBLIC_DEMO_EMAIL },
     update: {
       fullName: PUBLIC_DEMO_FULL_NAME,
@@ -683,7 +757,7 @@ async function seedPublicShowcaseOrg(
     select: { id: true },
   });
 
-  const adminMember = await prisma.organizationMember.upsert({
+  const adminMember = await tx.organizationMember.upsert({
     where: {
       organizationId_invitedEmail: {
         organizationId: org.id,
@@ -715,7 +789,7 @@ async function seedPublicShowcaseOrg(
   });
 
   const employeesByEmail = await upsertSyntheticEmployees(
-    prisma,
+    tx,
     org.id,
     adminUser.id,
     PUBLIC_SYNTHETIC_EMPLOYEES,
@@ -754,7 +828,7 @@ async function seedPublicShowcaseOrg(
     },
   });
 
-  const tripStats = await ensureShowcaseTrips(prisma, catalog, trips);
+  const tripStats = await ensureShowcaseTrips(tx, catalog, trips);
   return {
     orgId: org.id,
     adminUserId: adminUser.id,
@@ -763,10 +837,64 @@ async function seedPublicShowcaseOrg(
   };
 }
 
-async function seedPrivateOwnerOrg(
+/**
+ * Preflight-validates owner state before any DB writes occur in bootstrap mode
+ * so invalid owner configurations fail fast without touching public or private orgs.
+ */
+async function preflightValidateOwner(
   prisma: PrismaClient,
+  ownerConfig: ShowcaseOwnerConfig,
+): Promise<{ needsPasswordHash: boolean }> {
+  const email = ownerConfig.email.trim().toLowerCase();
+  if (
+    email === PUBLIC_DEMO_EMAIL ||
+    email.endsWith(`@${PUBLIC_SYNTHETIC_DOMAIN}`) ||
+    email.endsWith(`@${PRIVATE_SYNTHETIC_DOMAIN}`)
+  ) {
+    throw new Error(
+      "OWNER_ADMIN_EMAIL cannot overlap with the public demo account or synthetic showcase domains",
+    );
+  }
+
+  if (ownerConfig.resetPassword && !ownerConfig.password) {
+    throw new Error(
+      "OWNER_ADMIN_PASSWORD is required when OWNER_ADMIN_RESET_PASSWORD=true",
+    );
+  }
+
+  const existingOwner = await prisma.user.findUnique({
+    where: { email: ownerConfig.email },
+    select: {
+      id: true,
+      passwordHash: true,
+    },
+  });
+
+  if (existingOwner) {
+    const needsPasswordHash =
+      ownerConfig.resetPassword || existingOwner.passwordHash === null;
+    if (needsPasswordHash && !ownerConfig.password) {
+      throw new Error(
+        "OWNER_ADMIN_PASSWORD is required because the existing owner user has no passwordHash or OWNER_ADMIN_RESET_PASSWORD=true",
+      );
+    }
+    return { needsPasswordHash };
+  }
+
+  if (!ownerConfig.password) {
+    throw new Error(
+      "OWNER_ADMIN_PASSWORD is required when creating a new owner admin user",
+    );
+  }
+
+  return { needsPasswordHash: true };
+}
+
+async function seedPrivateOwnerOrg(
+  tx: Prisma.TransactionClient,
   catalog: CatalogLookup,
   ownerConfig: ShowcaseOwnerConfig,
+  precomputedOwnerPasswordHash: string | null,
   bcryptRounds: number,
   now: Date,
 ): Promise<{
@@ -777,7 +905,7 @@ async function seedPrivateOwnerOrg(
 }> {
   const timeline = buildShowcaseTimeline(now);
 
-  const org = await prisma.organization.upsert({
+  const org = await tx.organization.upsert({
     where: { id: SHOWCASE_PRIVATE_IDS.org },
     update: {
       name: ownerConfig.orgName,
@@ -791,7 +919,7 @@ async function seedPrivateOwnerOrg(
     select: { id: true, name: true },
   });
 
-  const existingOwner = await prisma.user.findUnique({
+  const existingOwner = await tx.user.findUnique({
     where: { email: ownerConfig.email },
     select: {
       id: true,
@@ -818,10 +946,9 @@ async function seedPrivateOwnerOrg(
           "OWNER_ADMIN_PASSWORD is required because the existing owner user has no passwordHash or OWNER_ADMIN_RESET_PASSWORD=true",
         );
       }
-      updateData.passwordHash = await bcrypt.hash(
-        ownerConfig.password,
-        bcryptRounds,
-      );
+      updateData.passwordHash =
+        precomputedOwnerPasswordHash ??
+        (await bcrypt.hash(ownerConfig.password, bcryptRounds));
       if (existingOwner.passwordHash !== null) {
         updateData.tokenVersion = { increment: 1 };
       }
@@ -829,7 +956,7 @@ async function seedPrivateOwnerOrg(
 
     ownerUser =
       Object.keys(updateData).length > 0
-        ? await prisma.user.update({
+        ? await tx.user.update({
             where: { id: existingOwner.id },
             data: updateData,
             select: { id: true, fullName: true, phone: true },
@@ -845,12 +972,11 @@ async function seedPrivateOwnerOrg(
         "OWNER_ADMIN_PASSWORD is required when creating a new owner admin user",
       );
     }
-    const ownerPasswordHash = await bcrypt.hash(
-      ownerConfig.password,
-      bcryptRounds,
-    );
+    const ownerPasswordHash =
+      precomputedOwnerPasswordHash ??
+      (await bcrypt.hash(ownerConfig.password, bcryptRounds));
     // New owner user starts with emailVerifiedAt: null so real OTP verification can be tested.
-    ownerUser = await prisma.user.create({
+    ownerUser = await tx.user.create({
       data: {
         email: ownerConfig.email,
         fullName: ownerConfig.fullName ?? DEFAULT_OWNER_FULL_NAME,
@@ -863,7 +989,7 @@ async function seedPrivateOwnerOrg(
     });
   }
 
-  const existingMembership = await prisma.organizationMember.findUnique({
+  const existingMembership = await tx.organizationMember.findUnique({
     where: {
       organizationId_invitedEmail: {
         organizationId: org.id,
@@ -873,7 +999,7 @@ async function seedPrivateOwnerOrg(
     select: { id: true, joinedAt: true },
   });
 
-  const ownerMember = await prisma.organizationMember.upsert({
+  const ownerMember = await tx.organizationMember.upsert({
     where: {
       organizationId_invitedEmail: {
         organizationId: org.id,
@@ -903,7 +1029,7 @@ async function seedPrivateOwnerOrg(
   });
 
   const employeesByEmail = await upsertSyntheticEmployees(
-    prisma,
+    tx,
     org.id,
     ownerUser.id,
     PRIVATE_SYNTHETIC_EMPLOYEES,
@@ -942,7 +1068,7 @@ async function seedPrivateOwnerOrg(
     },
   });
 
-  const tripStats = await ensureShowcaseTrips(prisma, catalog, trips);
+  const tripStats = await ensureShowcaseTrips(tx, catalog, trips);
   return {
     orgId: org.id,
     ownerUserId: ownerUser.id,
@@ -952,8 +1078,9 @@ async function seedPrivateOwnerOrg(
 }
 
 /**
- * Resets ONLY rows scoped to the public showcase org or public showcase users,
- * preserving private owner rows, organic users/data, and monotonic reference_counters.
+ * Atomically resets ONLY rows scoped to the public showcase org or public showcase users
+ * and re-seeds the public showcase org in a single transaction, preserving private owner
+ * rows, organic users/data, and monotonic reference_counters.
  */
 export async function resetPublicShowcase(
   prisma: PrismaClient,
@@ -972,18 +1099,20 @@ export async function resetPublicShowcase(
     (e) => e.userId,
   ).filter((id): id is string => id !== null);
 
-  const publicUsers = await prisma.user.findMany({
-    where: {
-      OR: [
-        { id: { in: [SHOWCASE_PUBLIC_IDS.adminUser, ...syntheticPublicIds] } },
-        { email: { in: [PUBLIC_DEMO_EMAIL, ...syntheticPublicEmails] } },
-      ],
-    },
-    select: { id: true },
-  });
-  const publicUserIds = publicUsers.map((u) => u.id);
+  const { deleted, publicResult } = await prisma.$transaction(async (tx) => {
+    const publicUsers = await tx.user.findMany({
+      where: {
+        OR: [
+          {
+            id: { in: [SHOWCASE_PUBLIC_IDS.adminUser, ...syntheticPublicIds] },
+          },
+          { email: { in: [PUBLIC_DEMO_EMAIL, ...syntheticPublicEmails] } },
+        ],
+      },
+      select: { id: true },
+    });
+    const publicUserIds = publicUsers.map((u) => u.id);
 
-  const deleted = await prisma.$transaction(async (tx) => {
     const scopedTrips = await tx.trip.findMany({
       where: {
         OR: [
@@ -1073,24 +1202,27 @@ export async function resetPublicShowcase(
       await tx.inquiry.deleteMany({ where: { OR: inquiryFilters } })
     ).count;
 
-    return {
-      receipts,
-      payments,
-      trips,
-      bookingHolds,
-      members,
-      verificationTokens,
-      inquiries,
-    };
-  });
+    const seededPublic = await seedPublicShowcaseOrg(
+      tx,
+      catalog,
+      demoPasswordHash,
+      now,
+      true,
+    );
 
-  const publicResult = await seedPublicShowcaseOrg(
-    prisma,
-    catalog,
-    demoPasswordHash,
-    now,
-    true,
-  );
+    return {
+      deleted: {
+        receipts,
+        payments,
+        trips,
+        bookingHolds,
+        members,
+        verificationTokens,
+        inquiries,
+      },
+      publicResult: seededPublic,
+    };
+  }, SHOWCASE_TX_OPTIONS);
 
   return {
     mode: "reset-public",
@@ -1117,15 +1249,20 @@ export async function seedShowcase(
 
   const now = options.now ?? new Date();
   const catalog = await loadCatalogLookup(prisma);
+  const ownerPlan = config.owner
+    ? await preflightValidateOwner(prisma, config.owner)
+    : null;
+
   const bcryptRounds = getShowcaseBcryptRounds(config.nodeEnv);
   const demoPasswordHash = await bcrypt.hash(config.demoPassword, bcryptRounds);
+  const ownerPasswordHash =
+    config.owner && ownerPlan?.needsPasswordHash && config.owner.password
+      ? await bcrypt.hash(config.owner.password, bcryptRounds)
+      : null;
 
-  const publicResult = await seedPublicShowcaseOrg(
-    prisma,
-    catalog,
-    demoPasswordHash,
-    now,
-    false,
+  const publicResult = await prisma.$transaction(
+    (tx) => seedPublicShowcaseOrg(tx, catalog, demoPasswordHash, now, false),
+    SHOWCASE_TX_OPTIONS,
   );
 
   let privateOrgId: string | null = null;
@@ -1134,12 +1271,18 @@ export async function seedShowcase(
   let privateTripsReused = 0;
 
   if (config.owner) {
-    const privateResult = await seedPrivateOwnerOrg(
-      prisma,
-      catalog,
-      config.owner,
-      bcryptRounds,
-      now,
+    const ownerConfig = config.owner;
+    const privateResult = await prisma.$transaction(
+      (tx) =>
+        seedPrivateOwnerOrg(
+          tx,
+          catalog,
+          ownerConfig,
+          ownerPasswordHash,
+          bcryptRounds,
+          now,
+        ),
+      SHOWCASE_TX_OPTIONS,
     );
     privateOrgId = privateResult.orgId;
     privateOwnerUserId = privateResult.ownerUserId;

@@ -138,12 +138,23 @@ describe("Production-safe portfolio showcase seed & public reset (BE-009)", () =
   });
 
   describe("resolveShowcaseSeedConfig gating & validation", () => {
-    it("refuses execution in all environments unless ALLOW_PRODUCTION_SHOWCASE_SEED=true", () => {
+    it("refuses execution in all environments unless ALLOW_PRODUCTION_SHOWCASE_SEED is literally 'true'", () => {
       for (const nodeEnv of ["development", "test", "production"]) {
         expect(() =>
           resolveShowcaseSeedConfig({
             NODE_ENV: nodeEnv,
             DATABASE_URL: TEST_DB_URL,
+            SHOWCASE_DEMO_PASSWORD: DEMO_PASS_1,
+          }),
+        ).toThrow(/ALLOW_PRODUCTION_SHOWCASE_SEED/);
+      }
+
+      for (const badFlag of [" true", "true ", " true ", "TRUE", "1"]) {
+        expect(() =>
+          resolveShowcaseSeedConfig({
+            NODE_ENV: "production",
+            DATABASE_URL: TEST_DB_URL,
+            ALLOW_PRODUCTION_SHOWCASE_SEED: badFlag,
             SHOWCASE_DEMO_PASSWORD: DEMO_PASS_1,
           }),
         ).toThrow(/ALLOW_PRODUCTION_SHOWCASE_SEED/);
@@ -691,9 +702,13 @@ describe("Production-safe portfolio showcase seed & public reset (BE-009)", () =
     });
 
     it("creates a brand-new owner user with emailVerifiedAt: null so real OTP verification can be tested", async () => {
-      // Remove private org so fresh owner attaches cleanly.
+      // Remove previous private org and owner personal trips so fresh owner attaches cleanly.
       await cleanupTestEntities(
-        [freshOwnerEmail, ...PRIVATE_SYNTHETIC_EMPLOYEES.map((e) => e.email)],
+        [
+          ownerEmail,
+          freshOwnerEmail,
+          ...PRIVATE_SYNTHETIC_EMPLOYEES.map((e) => e.email),
+        ],
         [SHOWCASE_PRIVATE_IDS.org],
       );
 
@@ -709,6 +724,7 @@ describe("Production-safe portfolio showcase seed & public reset (BE-009)", () =
 
       const result = await seedShowcase(prisma, config, { now: FIXED_NOW });
       expect(result.privateOwnerUserId).not.toBeNull();
+      expect(result.privateTripsCreated).toBe(9);
 
       const createdOwner = await prisma.user.findUniqueOrThrow({
         where: { email: freshOwnerEmail },
@@ -721,6 +737,253 @@ describe("Production-safe portfolio showcase seed & public reset (BE-009)", () =
           createdOwner.passwordHash ?? "",
         ),
       ).toBe(true);
+    });
+
+    it("preflight-fails before touching public or private orgs when owner lacks passwordHash and OWNER_ADMIN_PASSWORD is missing", async () => {
+      const noPassOwnerEmail = `nopass-owner.${runSuffix}@showcase-test.example`;
+      const missingOwnerEmail = `missing-owner.${runSuffix}@showcase-test.example`;
+      await cleanupTestEntities(
+        [...allSyntheticEmails, noPassOwnerEmail, missingOwnerEmail],
+        allOrgIds,
+      );
+
+      await prisma.user.create({
+        data: {
+          email: noPassOwnerEmail,
+          fullName: "Google Only Owner",
+          emailVerifiedAt: new Date("2026-07-01T10:00:00Z"),
+          passwordHash: null,
+        },
+      });
+
+      try {
+        const existingNoPassConfig = resolveShowcaseSeedConfig({
+          NODE_ENV: "test",
+          DATABASE_URL: TEST_DB_URL,
+          ALLOW_PRODUCTION_SHOWCASE_SEED: "true",
+          SHOWCASE_DEMO_PASSWORD: DEMO_PASS_1,
+          OWNER_ADMIN_EMAIL: noPassOwnerEmail,
+        });
+
+        await expect(
+          seedShowcase(prisma, existingNoPassConfig, { now: FIXED_NOW }),
+        ).rejects.toThrow(/OWNER_ADMIN_PASSWORD/);
+
+        // Verify zero DB writes occurred for either org or the public demo user.
+        expect(
+          await prisma.organization.findUnique({
+            where: { id: SHOWCASE_PUBLIC_IDS.org },
+          }),
+        ).toBeNull();
+        expect(
+          await prisma.organization.findUnique({
+            where: { id: SHOWCASE_PRIVATE_IDS.org },
+          }),
+        ).toBeNull();
+        expect(
+          await prisma.user.findUnique({
+            where: { email: PUBLIC_DEMO_EMAIL },
+          }),
+        ).toBeNull();
+
+        const newOwnerNoPassConfig = resolveShowcaseSeedConfig({
+          NODE_ENV: "test",
+          DATABASE_URL: TEST_DB_URL,
+          ALLOW_PRODUCTION_SHOWCASE_SEED: "true",
+          SHOWCASE_DEMO_PASSWORD: DEMO_PASS_1,
+          OWNER_ADMIN_EMAIL: missingOwnerEmail,
+        });
+
+        await expect(
+          seedShowcase(prisma, newOwnerNoPassConfig, { now: FIXED_NOW }),
+        ).rejects.toThrow(/OWNER_ADMIN_PASSWORD/);
+
+        expect(
+          await prisma.organization.findUnique({
+            where: { id: SHOWCASE_PUBLIC_IDS.org },
+          }),
+        ).toBeNull();
+        expect(
+          await prisma.organization.findUnique({
+            where: { id: SHOWCASE_PRIVATE_IDS.org },
+          }),
+        ).toBeNull();
+      } finally {
+        await cleanupTestEntities(
+          [noPassOwnerEmail, missingOwnerEmail],
+          allOrgIds,
+        );
+      }
+    });
+
+    it("fails fast on orphan or foreign Payment.idempotencyKey collisions and rolls back --reset-public atomically", async () => {
+      await cleanupTestEntities(allSyntheticEmails, allOrgIds);
+
+      const vehicleClass = await prisma.vehicleClass.findUniqueOrThrow({
+        where: { slug: "executive-sedan" },
+      });
+
+      // 1. Orphan payment collision (missing linked trip & receipt) fails fast with descriptive error (not raw P2002).
+      const orphanPayment = await prisma.payment.create({
+        data: {
+          tripId: null,
+          bookingHoldId: null,
+          idempotencyKey: "showcase:v1:public:corp-01",
+          amountCents: 11000,
+          currency: "USD",
+          status: "failed",
+          provider: "simulated",
+        },
+      });
+
+      const seedConfig = resolveShowcaseSeedConfig({
+        NODE_ENV: "test",
+        DATABASE_URL: TEST_DB_URL,
+        ALLOW_PRODUCTION_SHOWCASE_SEED: "true",
+        SHOWCASE_DEMO_PASSWORD: DEMO_PASS_1,
+      });
+
+      try {
+        await expect(
+          seedShowcase(prisma, seedConfig, { now: FIXED_NOW }),
+        ).rejects.toThrow(/orphaned.*trip and receipt/i);
+      } finally {
+        await prisma.payment.delete({ where: { id: orphanPayment.id } });
+      }
+
+      // 2. Seed public org cleanly, then plant a foreign payment colliding with the last public blueprint (pers-03).
+      const seeded = await seedShowcase(prisma, seedConfig, { now: FIXED_NOW });
+      expect(seeded.publicTripsCreated).toBe(9);
+
+      const foreignUser = await prisma.user.create({
+        data: {
+          email: organicEmail,
+          fullName: "Foreign Collision User",
+          emailVerifiedAt: new Date("2026-07-01T10:00:00Z"),
+          passwordHash: await bcrypt.hash("ForeignPass1!", 4),
+        },
+      });
+
+      const foreignTripRef = `MSR-20260715-${String(Math.floor(1000 + Math.random() * 8000))}`;
+      const foreignReceiptRef = `RCP-202607-${String(Math.floor(1000 + Math.random() * 8000))}`;
+      const foreignTrip = await prisma.trip.create({
+        data: {
+          reference: foreignTripRef,
+          scope: "personal",
+          userId: foreignUser.id,
+          service: "pointToPoint",
+          timing: "scheduled",
+          status: "completed",
+          paymentStatus: "paid",
+          pickupLocation: "Foreign Origin",
+          dropoffLocation: "Foreign Destination",
+          scheduledAt: new Date("2026-07-16T10:00:00Z"),
+          bookedAt: new Date("2026-07-15T10:00:00Z"),
+          vehicleClassId: vehicleClass.id,
+          vehicleClassSlug: vehicleClass.slug,
+          vehicleClassNameSnapshot: vehicleClass.nameEn,
+          pricingKind: "customQuote",
+          fareCents: 16000,
+          currency: "USD",
+          contactName: foreignUser.fullName,
+          contactEmail: foreignUser.email,
+          contactPhone: "+201009998877",
+          passengerName: foreignUser.fullName,
+        },
+      });
+
+      // Replace pers-03's payment key on the public trip with a temporary key so the foreign payment can own
+      // "showcase:v1:public:pers-03" while the public org still has all 9 trips before --reset-public runs.
+      const publicPers03Payment = await prisma.payment.findUniqueOrThrow({
+        where: { idempotencyKey: "showcase:v1:public:pers-03" },
+        select: { id: true },
+      });
+      await prisma.payment.update({
+        where: { id: publicPers03Payment.id },
+        data: { idempotencyKey: `temp-public-pers-03-${runSuffix}` },
+      });
+
+      const foreignPayment = await prisma.payment.create({
+        data: {
+          tripId: foreignTrip.id,
+          idempotencyKey: "showcase:v1:public:pers-03",
+          amountCents: 16000,
+          currency: "USD",
+          status: "succeeded",
+          provider: "simulated",
+          providerReference: `sim_${foreignTripRef}`,
+          paidAt: new Date("2026-07-15T10:00:00Z"),
+        },
+      });
+      await prisma.receipt.create({
+        data: {
+          tripId: foreignTrip.id,
+          paymentId: foreignPayment.id,
+          receiptReference: foreignReceiptRef,
+          amountCents: 16000,
+          currency: "USD",
+          issuedAt: new Date("2026-07-15T10:00:00Z"),
+          snapshotJson: { marker: "foreign-collision" },
+        },
+      });
+
+      const snapshotTripsBefore = await prisma.trip.findMany({
+        where: {
+          OR: [
+            { organizationId: SHOWCASE_PUBLIC_IDS.org },
+            { userId: seeded.publicAdminUserId },
+          ],
+        },
+        orderBy: { id: "asc" },
+        select: { id: true, reference: true },
+      });
+      const snapshotMembersBefore = await prisma.organizationMember.count({
+        where: { organizationId: SHOWCASE_PUBLIC_IDS.org },
+      });
+      const snapshotDemoUserBefore = await prisma.user.findUniqueOrThrow({
+        where: { id: seeded.publicAdminUserId },
+        select: { tokenVersion: true, passwordHash: true },
+      });
+
+      expect(snapshotTripsBefore).toHaveLength(9);
+      expect(snapshotMembersBefore).toBe(5);
+
+      // Running seedShowcase hits the foreign idempotencyKey collision and fails fast.
+      await expect(
+        seedShowcase(prisma, seedConfig, { now: FIXED_NOW }),
+      ).rejects.toThrow(/foreign scope\/org\/user/i);
+
+      // Running resetPublicShowcase deletes the 9 public trips inside the transaction, then hits the foreign
+      // idempotencyKey collision during re-seed — the ENTIRE transaction MUST roll back so zero rows are wiped!
+      await expect(
+        resetPublicShowcase(
+          prisma,
+          { nodeEnv: "test", demoPassword: DEMO_PASS_2 },
+          { now: FIXED_NOW },
+        ),
+      ).rejects.toThrow(/foreign scope\/org\/user/i);
+
+      const snapshotTripsAfter = await prisma.trip.findMany({
+        where: {
+          OR: [
+            { organizationId: SHOWCASE_PUBLIC_IDS.org },
+            { userId: seeded.publicAdminUserId },
+          ],
+        },
+        orderBy: { id: "asc" },
+        select: { id: true, reference: true },
+      });
+      const snapshotMembersAfter = await prisma.organizationMember.count({
+        where: { organizationId: SHOWCASE_PUBLIC_IDS.org },
+      });
+      const snapshotDemoUserAfter = await prisma.user.findUniqueOrThrow({
+        where: { id: seeded.publicAdminUserId },
+        select: { tokenVersion: true, passwordHash: true },
+      });
+
+      expect(snapshotTripsAfter).toEqual(snapshotTripsBefore);
+      expect(snapshotMembersAfter).toBe(snapshotMembersBefore);
+      expect(snapshotDemoUserAfter).toEqual(snapshotDemoUserBefore);
     });
   });
 });

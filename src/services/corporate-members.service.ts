@@ -313,15 +313,15 @@ export function createCorporateMembersService(
       await lockOrgAndVerifyAdmin(tx, ctx);
       const member = await lockMemberInOrg(tx, ctx.organizationId, memberId);
 
-      if (member.status !== "active") {
-        throw createInvalidTransitionError(
-          "Only active members can have their role changed",
-        );
-      }
-
       if (isProtectedDemoEmail(member.invitedEmail, protectedDemoEmails)) {
         throw createDemoAccountRestrictedError(
           "Role changes are disabled for the shared portfolio demo administrator",
+        );
+      }
+
+      if (member.status !== "active") {
+        throw createInvalidTransitionError(
+          "Only active members can have their role changed",
         );
       }
 
@@ -371,15 +371,15 @@ export function createCorporateMembersService(
       await lockOrgAndVerifyAdmin(tx, ctx);
       const member = await lockMemberInOrg(tx, ctx.organizationId, memberId);
 
-      if (member.status !== "active") {
-        throw createInvalidTransitionError(
-          "Only active members can be disabled",
-        );
-      }
-
       if (isProtectedDemoEmail(member.invitedEmail, protectedDemoEmails)) {
         throw createDemoAccountRestrictedError(
           "Disabling the shared portfolio demo administrator is not permitted",
+        );
+      }
+
+      if (member.status !== "active") {
+        throw createInvalidTransitionError(
+          "Only active members can be disabled",
         );
       }
 
@@ -426,6 +426,12 @@ export function createCorporateMembersService(
     return prisma.$transaction(async (tx) => {
       await lockOrgAndVerifyAdmin(tx, ctx);
       const member = await lockMemberInOrg(tx, ctx.organizationId, memberId);
+
+      if (isProtectedDemoEmail(member.invitedEmail, protectedDemoEmails)) {
+        throw createDemoAccountRestrictedError(
+          "Membership status changes are disabled for the shared portfolio demo account",
+        );
+      }
 
       if (member.status !== "disabled" || member.userId === null) {
         throw createInvalidTransitionError(

@@ -6,6 +6,7 @@ import { seedCatalog } from "../prisma/seed-catalog.js";
 import { createApp } from "../src/app.js";
 import { envSchema } from "../src/config/env.js";
 import { disconnectPrisma, prisma } from "../src/config/prisma.js";
+import type { GoogleIdTokenVerifier } from "../src/services/auth.service.js";
 import type {
   CorporateInviteDispatcher,
   OtpDispatcher,
@@ -15,14 +16,19 @@ import { parseProtectedDemoEmails } from "../src/utils/demo-account.js";
 describe("Protected portfolio demo account runtime guards (PROTECTED_DEMO_EMAILS)", () => {
   const suffix = crypto.randomBytes(4).toString("hex");
   const demoEmail = `demo.${suffix}@masar.test`;
+  const unseededProtectedEmail = `preseed.${suffix}@masar.test`;
+  const unverifiedProtectedEmail = `unverified.${suffix}@masar.test`;
   const demoEmployeeEmail = `emp.${suffix}@demo.masar.example`;
   const regularEmail = `owner.${suffix}@showcase-test.example`;
+  const regularGoogleEmail = `google-regular.${suffix}@showcase-test.example`;
+  const regularSignupEmail = `signup-regular.${suffix}@showcase-test.example`;
   const demoPassword = "DemoGuardPass1!";
   const regularPassword = "RegularOwnerPass1!";
   const demoOrgId = crypto.randomUUID();
   const regularOrgId = crypto.randomUUID();
 
   let demoUserId = "";
+  let unverifiedProtectedUserId = "";
   let demoAdminMemberId = "";
   let demoEmployeeMemberId = "";
   let demoPendingMemberId = "";
@@ -31,12 +37,20 @@ describe("Protected portfolio demo account runtime guards (PROTECTED_DEMO_EMAILS
 
   const otpSpy = vi.fn<OtpDispatcher>();
   const inviteSpy = vi.fn<CorporateInviteDispatcher>();
+  const googleVerifierSpy = vi.fn<GoogleIdTokenVerifier>();
 
   const app = createApp({
     nodeEnv: "test",
     enableRateLimit: false,
-    protectedDemoEmails: parseProtectedDemoEmails(demoEmail.toUpperCase()),
-    auth: { otpDispatcher: otpSpy, otpResendCooldownMs: 0 },
+    protectedDemoEmails: parseProtectedDemoEmails(
+      `${demoEmail.toUpperCase()}, ${unseededProtectedEmail}, ${unverifiedProtectedEmail}`,
+    ),
+    auth: {
+      otpDispatcher: otpSpy,
+      otpResendCooldownMs: 0,
+      googleClientId: "test-google-client-id",
+      verifyGoogleIdToken: googleVerifierSpy,
+    },
     corporate: { inviteDispatcher: inviteSpy, inviteResendCooldownMs: 0 },
   });
 
@@ -59,36 +73,46 @@ describe("Protected portfolio demo account runtime guards (PROTECTED_DEMO_EMAILS
       ],
     });
 
-    const [demoUser, demoEmployee, regularUser] = await Promise.all([
-      prisma.user.create({
-        data: {
-          email: demoEmail,
-          fullName: "Demo Admin",
-          phone: "+201001112201",
-          emailVerifiedAt: new Date("2026-08-01T10:00:00Z"),
-          passwordHash: demoHash,
-        },
-      }),
-      prisma.user.create({
-        data: {
-          email: demoEmployeeEmail,
-          fullName: "Synthetic Employee",
-          emailVerifiedAt: new Date("2026-08-01T10:00:00Z"),
-          passwordHash: null,
-        },
-      }),
-      prisma.user.create({
-        data: {
-          email: regularEmail,
-          fullName: "Regular Admin",
-          phone: "+201002223301",
-          emailVerifiedAt: new Date("2026-08-01T10:00:00Z"),
-          passwordHash: regularHash,
-        },
-      }),
-    ]);
+    const [demoUser, unverifiedProtectedUser, demoEmployee, regularUser] =
+      await Promise.all([
+        prisma.user.create({
+          data: {
+            email: demoEmail,
+            fullName: "Demo Admin",
+            phone: "+201001112201",
+            emailVerifiedAt: new Date("2026-08-01T10:00:00Z"),
+            passwordHash: demoHash,
+          },
+        }),
+        prisma.user.create({
+          data: {
+            email: unverifiedProtectedEmail,
+            fullName: "Unverified Protected Demo",
+            emailVerifiedAt: null,
+            passwordHash: demoHash,
+          },
+        }),
+        prisma.user.create({
+          data: {
+            email: demoEmployeeEmail,
+            fullName: "Synthetic Employee",
+            emailVerifiedAt: new Date("2026-08-01T10:00:00Z"),
+            passwordHash: null,
+          },
+        }),
+        prisma.user.create({
+          data: {
+            email: regularEmail,
+            fullName: "Regular Admin",
+            phone: "+201002223301",
+            emailVerifiedAt: new Date("2026-08-01T10:00:00Z"),
+            passwordHash: regularHash,
+          },
+        }),
+      ]);
 
     demoUserId = demoUser.id;
+    unverifiedProtectedUserId = unverifiedProtectedUser.id;
     regularUserId = regularUser.id;
 
     const [mDemoAdmin, mDemoEmp, mDemoPending] = await Promise.all([
@@ -144,7 +168,27 @@ describe("Protected portfolio demo account runtime guards (PROTECTED_DEMO_EMAILS
   });
 
   afterAll(async () => {
-    const userIds = [demoUserId, regularUserId].filter(Boolean);
+    const allTestEmails = [
+      demoEmail,
+      unseededProtectedEmail,
+      unverifiedProtectedEmail,
+      demoEmployeeEmail,
+      regularEmail,
+      regularGoogleEmail,
+      regularSignupEmail,
+    ];
+    const foundUsers = await prisma.user.findMany({
+      where: { email: { in: allTestEmails } },
+      select: { id: true },
+    });
+    const userIds = Array.from(
+      new Set([
+        ...[demoUserId, unverifiedProtectedUserId, regularUserId].filter(
+          Boolean,
+        ),
+        ...foundUsers.map((u) => u.id),
+      ]),
+    );
     const orgIds = [demoOrgId, regularOrgId];
     const trips = await prisma.trip.findMany({
       where: {
@@ -186,6 +230,7 @@ describe("Protected portfolio demo account runtime guards (PROTECTED_DEMO_EMAILS
       await tx.verificationToken.deleteMany({
         where: {
           OR: [
+            { email: { in: allTestEmails } },
             { userId: { in: userIds } },
             { organizationMember: { organizationId: { in: orgIds } } },
           ],
@@ -197,7 +242,7 @@ describe("Protected portfolio demo account runtime guards (PROTECTED_DEMO_EMAILS
       await tx.organization.deleteMany({ where: { id: { in: orgIds } } });
       await tx.user.deleteMany({
         where: {
-          email: { in: [demoEmail, demoEmployeeEmail, regularEmail] },
+          email: { in: allTestEmails },
         },
       });
     });
@@ -364,6 +409,16 @@ describe("Protected portfolio demo account runtime guards (PROTECTED_DEMO_EMAILS
       expect(disableAdminRes.status).toBe(403);
       expect(disableAdminRes.body.data.code).toBe("DEMO_ACCOUNT_RESTRICTED");
 
+      // Reactivating an already-active protected member ALSO returns 403 DEMO_ACCOUNT_RESTRICTED
+      // (protected guard runs before status-transition checks).
+      const reactivateActiveAdminRes = await agent.post(
+        `/api/v1/corporate/members/${demoAdminMemberId}/reactivate`,
+      );
+      expect(reactivateActiveAdminRes.status).toBe(403);
+      expect(reactivateActiveAdminRes.body.data.code).toBe(
+        "DEMO_ACCOUNT_RESTRICTED",
+      );
+
       // Revert synthetic employee back to employee.
       expect(
         (
@@ -372,6 +427,189 @@ describe("Protected portfolio demo account runtime guards (PROTECTED_DEMO_EMAILS
             .send({ role: "employee" })
         ).status,
       ).toBe(200);
+    });
+
+    it("blocks non-protected org admins from inviting or resending invites targeting protected demo emails", async () => {
+      inviteSpy.mockClear();
+      const regularAgent = request.agent(app);
+      await regularAgent
+        .post("/api/v1/auth/login")
+        .send({ email: regularEmail, password: regularPassword });
+
+      const membersBefore = await prisma.organizationMember.count({
+        where: { organizationId: regularOrgId },
+      });
+      const tokensBefore = await prisma.verificationToken.count({
+        where: { email: demoEmail, purpose: "corporate_invite" },
+      });
+
+      const inviteTargetRes = await regularAgent
+        .post("/api/v1/corporate/members/invite")
+        .send({
+          email: demoEmail.toUpperCase(),
+          role: "employee",
+          fullName: "Protected Target",
+        });
+      expect(inviteTargetRes.status).toBe(403);
+      expect(inviteTargetRes.body.data.code).toBe("DEMO_ACCOUNT_RESTRICTED");
+      expect(inviteSpy).not.toHaveBeenCalled();
+
+      expect(
+        await prisma.organizationMember.count({
+          where: { organizationId: regularOrgId },
+        }),
+      ).toBe(membersBefore);
+      expect(
+        await prisma.verificationToken.count({
+          where: { email: demoEmail, purpose: "corporate_invite" },
+        }),
+      ).toBe(tokensBefore);
+
+      // Seed a pre-existing pending member row in regularOrgId targeting a protected email.
+      const originalInvitedAt = new Date("2026-08-05T10:00:00Z");
+      const pendingProtectedTarget = await prisma.organizationMember.create({
+        data: {
+          organizationId: regularOrgId,
+          userId: null,
+          invitedEmail: demoEmail,
+          displayName: "Pre-existing Protected Pending",
+          role: "employee",
+          status: "pending",
+          invitedAt: originalInvitedAt,
+        },
+      });
+
+      try {
+        const resendTargetRes = await regularAgent.post(
+          `/api/v1/corporate/members/${pendingProtectedTarget.id}/resend-invite`,
+        );
+        expect(resendTargetRes.status).toBe(403);
+        expect(resendTargetRes.body.data.code).toBe("DEMO_ACCOUNT_RESTRICTED");
+        expect(inviteSpy).not.toHaveBeenCalled();
+
+        // Zero DB mutation: invitedAt unchanged and zero invite tokens created.
+        const reloaded = await prisma.organizationMember.findUniqueOrThrow({
+          where: { id: pendingProtectedTarget.id },
+          select: { invitedAt: true },
+        });
+        expect(reloaded.invitedAt?.toISOString()).toBe(
+          originalInvitedAt.toISOString(),
+        );
+        expect(
+          await prisma.verificationToken.count({
+            where: {
+              organizationMemberId: pendingProtectedTarget.id,
+              purpose: "corporate_invite",
+            },
+          }),
+        ).toBe(0);
+
+        // Role change, disable, and reactivate targeting a non-active protected member
+        // must all return 403 DEMO_ACCOUNT_RESTRICTED BEFORE status-transition checks (409).
+        const roleOnPendingRes = await regularAgent
+          .patch(`/api/v1/corporate/members/${pendingProtectedTarget.id}/role`)
+          .send({ role: "admin" });
+        expect(roleOnPendingRes.status).toBe(403);
+        expect(roleOnPendingRes.body.data.code).toBe("DEMO_ACCOUNT_RESTRICTED");
+
+        const disableOnPendingRes = await regularAgent.post(
+          `/api/v1/corporate/members/${pendingProtectedTarget.id}/disable`,
+        );
+        expect(disableOnPendingRes.status).toBe(403);
+        expect(disableOnPendingRes.body.data.code).toBe(
+          "DEMO_ACCOUNT_RESTRICTED",
+        );
+
+        const reactivateOnPendingRes = await regularAgent.post(
+          `/api/v1/corporate/members/${pendingProtectedTarget.id}/reactivate`,
+        );
+        expect(reactivateOnPendingRes.status).toBe(403);
+        expect(reactivateOnPendingRes.body.data.code).toBe(
+          "DEMO_ACCOUNT_RESTRICTED",
+        );
+
+        // Even if the protected member row is disabled with a userId, reactivate is still blocked.
+        await prisma.organizationMember.update({
+          where: { id: pendingProtectedTarget.id },
+          data: { status: "disabled", userId: demoUserId },
+        });
+        const reactivateDisabledProtectedRes = await regularAgent.post(
+          `/api/v1/corporate/members/${pendingProtectedTarget.id}/reactivate`,
+        );
+        expect(reactivateDisabledProtectedRes.status).toBe(403);
+        expect(reactivateDisabledProtectedRes.body.data.code).toBe(
+          "DEMO_ACCOUNT_RESTRICTED",
+        );
+      } finally {
+        await prisma.organizationMember.delete({
+          where: { id: pendingProtectedTarget.id },
+        });
+      }
+    });
+
+    it("blocks signup squatting and Google sign-in/linking for protected demo emails", async () => {
+      otpSpy.mockClear();
+      googleVerifierSpy.mockReset();
+
+      // 1. Pre-seed signup squatting blocked with zero DB mutation & zero OTP dispatch.
+      const signupProtectedRes = await request(app)
+        .post("/api/v1/auth/signup")
+        .send({
+          fullName: "Squatter Account",
+          email: unseededProtectedEmail.toUpperCase(),
+          password: "SquatterPassword1!",
+        });
+      expect(signupProtectedRes.status).toBe(403);
+      expect(signupProtectedRes.body.data.code).toBe("DEMO_ACCOUNT_RESTRICTED");
+      expect(otpSpy).not.toHaveBeenCalled();
+      expect(
+        await prisma.user.findUnique({
+          where: { email: unseededProtectedEmail },
+        }),
+      ).toBeNull();
+
+      // 2. Google auth targeting an existing verified protected user is blocked without linking googleSub.
+      googleVerifierSpy.mockResolvedValueOnce({
+        sub: `google-sub-demo-${suffix}`,
+        email: demoEmail.toUpperCase(),
+        fullName: "Google Attacker",
+        emailVerified: true,
+      });
+      const googleDemoRes = await request(app)
+        .post("/api/v1/auth/google")
+        .send({ idToken: "fake-demo-id-token" });
+      expect(googleDemoRes.status).toBe(403);
+      expect(googleDemoRes.body.data.code).toBe("DEMO_ACCOUNT_RESTRICTED");
+      const demoAfterGoogle = await prisma.user.findUniqueOrThrow({
+        where: { id: demoUserId },
+        select: { googleSub: true, passwordHash: true },
+      });
+      expect(demoAfterGoogle.googleSub).toBeNull();
+      expect(demoAfterGoogle.passwordHash).not.toBeNull();
+
+      // 3. Google auth targeting an unverified protected user does NOT null passwordHash or link googleSub.
+      const unverifiedBefore = await prisma.user.findUniqueOrThrow({
+        where: { id: unverifiedProtectedUserId },
+        select: { googleSub: true, passwordHash: true, tokenVersion: true },
+      });
+      googleVerifierSpy.mockResolvedValueOnce({
+        sub: `google-sub-unverified-${suffix}`,
+        email: unverifiedProtectedEmail,
+        fullName: "Google Claimer",
+        emailVerified: true,
+      });
+      const googleUnverifiedRes = await request(app)
+        .post("/api/v1/auth/google")
+        .send({ idToken: "fake-unverified-id-token" });
+      expect(googleUnverifiedRes.status).toBe(403);
+      expect(googleUnverifiedRes.body.data.code).toBe(
+        "DEMO_ACCOUNT_RESTRICTED",
+      );
+      const unverifiedAfter = await prisma.user.findUniqueOrThrow({
+        where: { id: unverifiedProtectedUserId },
+        select: { googleSub: true, passwordHash: true, tokenVersion: true },
+      });
+      expect(unverifiedAfter).toEqual(unverifiedBefore);
     });
 
     it("still allows full simulated booking holds and checkout for protected demo visitors", async () => {
@@ -450,6 +688,26 @@ describe("Protected portfolio demo account runtime guards (PROTECTED_DEMO_EMAILS
       // Logout revokes tokenVersion normally for non-protected users.
       await session1.post("/api/v1/auth/logout");
       expect((await session2.get("/api/v1/auth/me")).status).toBe(401);
+
+      // Non-protected signup and Google sign-in remain completely unaffected.
+      const signupRes = await request(app).post("/api/v1/auth/signup").send({
+        fullName: "Regular New User",
+        email: regularSignupEmail,
+        password: "RegularSignup1!",
+      });
+      expect(signupRes.status).toBe(201);
+
+      googleVerifierSpy.mockResolvedValueOnce({
+        sub: `google-sub-regular-${suffix}`,
+        email: regularGoogleEmail,
+        fullName: "Regular Google User",
+        emailVerified: true,
+      });
+      const googleRes = await request(app)
+        .post("/api/v1/auth/google")
+        .send({ idToken: "fake-regular-id-token" });
+      expect(googleRes.status).toBe(200);
+      expect(googleRes.body.data.user.email).toBe(regularGoogleEmail);
     });
   });
 });

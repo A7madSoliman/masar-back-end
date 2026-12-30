@@ -149,11 +149,13 @@ Public read-only catalog endpoint returning active database-driven fixed mobilit
 Configured via optional comma-separated `PROTECTED_DEMO_EMAILS` (empty by default; normalized lowercase). When a request targets or acts as a listed email, the API applies minimal anti-abuse safeguards while leaving non-listed accounts completely unaffected:
 
 - **`403 DEMO_ACCOUNT_RESTRICTED`** (JSend `fail`):
+  - `POST /api/v1/auth/signup` — prevents pre-seed squatting on protected demo emails (zero DB mutation, zero OTP dispatch).
+  - `POST /api/v1/auth/google` — prevents Google sign-in, `googleSub` linking, or unverified `passwordHash` clearing on protected demo emails.
   - `POST /api/v1/account/change-password` — prevents shared password lockout.
   - `PATCH /api/v1/account/profile` — prevents shared profile defacement.
   - `POST /api/v1/auth/reset-password` and `POST /api/v1/auth/verify-email/resend` — blocks recovery/OTP abuse.
-  - `POST /api/v1/corporate/members/invite` and `POST /api/v1/corporate/members/:memberId/resend-invite` — prevents external SMTP spam and admin-takeover chains.
-  - `PATCH /api/v1/corporate/members/:memberId/role` and `POST /api/v1/corporate/members/:memberId/disable` when targeting a protected member — defense-in-depth alongside `LAST_ACTIVE_ADMIN`.
+  - `POST /api/v1/corporate/members/invite` and `POST /api/v1/corporate/members/:memberId/resend-invite` — blocks both protected demo actors AND protected demo targets (zero DB mutation, zero SMTP dispatch) to prevent external SMTP spam and cross-org invitation abuse.
+  - `PATCH /api/v1/corporate/members/:memberId/role`, `POST /api/v1/corporate/members/:memberId/disable`, and `POST /api/v1/corporate/members/:memberId/reactivate` when targeting a protected member — evaluated before status-transition checks as defense-in-depth alongside `LAST_ACTIVE_ADMIN`.
 - **Silent / Non-Disruptive Guards:**
   - `POST /api/v1/auth/forgot-password` — returns the identical generic `200 OK` message immediately without creating a `verification_tokens` row or invoking SMTP.
   - `POST /api/v1/auth/logout` — clears only the caller's `masar_session` cookie without incrementing `users.token_version`, so one portfolio visitor signing out never kicks out concurrent visitors.

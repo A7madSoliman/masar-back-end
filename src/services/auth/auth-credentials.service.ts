@@ -1,7 +1,10 @@
 import type { Env } from "../../config/env.js";
 import { prisma } from "../../config/prisma.js";
 import { AppError } from "../../utils/app-error.js";
-import { isProtectedDemoEmail } from "../../utils/demo-account.js";
+import {
+  createDemoAccountRestrictedError,
+  isProtectedDemoEmail,
+} from "../../utils/demo-account.js";
 import {
   generateOtpCode,
   hashOtpCode,
@@ -41,6 +44,12 @@ export function createAuthCredentialsActions(
     input: SignupBody,
     options?: { locale?: SupportedEmailLocale },
   ): Promise<AuthSessionResult> {
+    if (isProtectedDemoEmail(input.email, protectedDemoEmails)) {
+      throw createDemoAccountRestrictedError(
+        "Signing up with a protected portfolio demo email is not permitted",
+      );
+    }
+
     // Documented product UX tradeoff: returning 409 EMAIL_ALREADY_EXISTS is retained
     // for FE-INT-01 signup guidance and mitigated by IP + per-email rate limiting.
     const existing = await prisma.user.findUnique({

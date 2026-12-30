@@ -1,5 +1,9 @@
 import { prisma } from "../../config/prisma.js";
 import { AppError } from "../../utils/app-error.js";
+import {
+  createDemoAccountRestrictedError,
+  isProtectedDemoEmail,
+} from "../../utils/demo-account.js";
 import { signAuthToken } from "../../utils/jwt.js";
 import {
   activatePendingInvitations,
@@ -31,6 +35,7 @@ export interface GoogleAuthActionOptions {
   jwtExpiresIn: string;
   googleClientId?: string;
   verifyGoogleIdToken: GoogleIdTokenVerifier;
+  protectedDemoEmails?: ReadonlySet<string>;
 }
 
 export const defaultGoogleIdTokenVerifier: GoogleIdTokenVerifier = async (
@@ -122,6 +127,7 @@ export const defaultGoogleIdTokenVerifier: GoogleIdTokenVerifier = async (
 export function createGoogleAuthAction(options: GoogleAuthActionOptions) {
   const { jwtSecret, jwtExpiresIn, googleClientId, verifyGoogleIdToken } =
     options;
+  const protectedDemoEmails = options.protectedDemoEmails ?? new Set<string>();
 
   async function googleAuth(idToken: string): Promise<AuthSessionResult> {
     if (!googleClientId) {
@@ -149,6 +155,12 @@ export function createGoogleAuthAction(options: GoogleAuthActionOptions) {
       });
     }
 
+    if (isProtectedDemoEmail(normalizedEmail, protectedDemoEmails)) {
+      throw createDemoAccountRestrictedError(
+        "Google sign-in is disabled for the shared portfolio demo account",
+      );
+    }
+
     const normalizedFullName =
       identity.fullName.trim().length >= 2
         ? identity.fullName.trim().slice(0, 120)
@@ -166,6 +178,11 @@ export function createGoogleAuthAction(options: GoogleAuthActionOptions) {
         >`SELECT id, email, email_verified_at, token_version FROM users WHERE google_sub = ${normalizedSub} FOR UPDATE`;
 
         const bySub = bySubRows[0];
+        if (bySub && isProtectedDemoEmail(bySub.email, protectedDemoEmails)) {
+          throw createDemoAccountRestrictedError(
+            "Google sign-in is disabled for the shared portfolio demo account",
+          );
+        }
         let user: {
           id: string;
           email: string;
