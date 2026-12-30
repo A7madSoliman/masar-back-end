@@ -234,7 +234,7 @@ model VehicleClass {
 }
 
 model MobilityPackage {
-  id            String   @id @default(uuid()) @db.Uuid
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   slug          String   @unique @db.VarChar(64)
   nameEn        String   @map("name_en") @db.VarChar(120)
   nameAr        String   @map("name_ar") @db.VarChar(120)
@@ -245,7 +245,7 @@ model MobilityPackage {
   sortOrder     Int      @default(0) @map("sort_order")
   imageUrl      String?  @map("image_url") @db.VarChar(512)
   createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt     DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  updatedAt     DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   @@index([isActive, sortOrder])
   @@map("mobility_packages")
