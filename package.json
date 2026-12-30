@@ -21,7 +21,9 @@
     "db:migrate": "prisma migrate dev",
     "db:migrate:deploy": "prisma migrate deploy",
     "db:seed": "prisma db seed",
-    "db:seed:catalog": "tsx prisma/seed-catalog.ts"
+    "db:seed:catalog": "tsx prisma/seed-catalog.ts",
+    "db:seed:showcase": "tsx prisma/seed-showcase.ts",
+    "db:reset:showcase-demo": "tsx prisma/seed-showcase.ts --reset-public"
   },
   "dependencies": {
     "@prisma/adapter-pg": "7.10.1",
