@@ -10,8 +10,10 @@ import {
 } from "vitest";
 import { seedCatalog } from "../prisma/seed-catalog.js";
 import { createApp } from "../src/app.js";
+import { env } from "../src/config/env.js";
 import { disconnectPrisma, prisma } from "../src/config/prisma.js";
 import { computeRouteFactorCents } from "../src/services/pricing.service.js";
+import { signAuthToken } from "../src/utils/jwt.js";
 
 const ON_DEMAND_PREMIUM_CENTS = 1500;
 
@@ -103,6 +105,9 @@ async function cleanupTestData(): Promise<void> {
       ],
     },
   });
+  await prisma.user.deleteMany({
+    where: { email: { endsWith: TEST_EMAIL_DOMAIN } },
+  });
   await prisma.vehicleModel.deleteMany({
     where: { slug: { startsWith: TEST_SLUG_PREFIX } },
   });
@@ -150,6 +155,7 @@ async function createTestHold(overrides: {
 
 async function createTestTrip(overrides: {
   reference: string;
+  userId?: string | null;
   vehicleClassId?: string;
   vehicleModelId?: string | null;
   vehicleClassSlug: string;
@@ -188,6 +194,7 @@ async function createTestTrip(overrides: {
     data: {
       reference: overrides.reference,
       scope: "personal",
+      userId: overrides.userId ?? null,
       organizationId: null,
       service: overrides.service ?? "pointToPoint",
       timing: overrides.timing ?? "scheduled",
@@ -832,6 +839,72 @@ describe("BE-003 Fleet Catalog, Availability & Quote Engine", () => {
       expect(exhaustedRes.body.data.emptyReason).toBe("availability");
       expect(exhaustedRes.body.data.classes[0].available).toBe(false);
       expect(exhaustedRes.body.data.classes[0].availableUnits).toBe(0);
+    });
+
+    it("releases fleet availability after cancelling a booked personal trip via the account endpoint", async () => {
+      const user = await prisma.user.create({
+        data: {
+          email: `cancel-owner${TEST_EMAIL_DOMAIN}`,
+          fullName: "Cancel Owner",
+          phone: "+201000000003",
+          emailVerifiedAt: new Date("2028-06-01T08:00:00.000Z"),
+        },
+        select: { id: true },
+      });
+
+      const trip = await createTestTrip({
+        reference: `${TEST_TRIP_REF_PREFIX}0100`,
+        userId: user.id,
+        vehicleClassSlug: "executive-suv",
+        vehicleClassNameSnapshot: "Executive SUV",
+        vehicleModelSnapshot: "Mercedes-Benz V-Class",
+        status: "booked",
+        scheduledAt: new Date("2028-06-15T10:00:00.000Z"),
+      });
+
+      const searchPayload = {
+        service: "pointToPoint",
+        timing: "scheduled",
+        pickupLocation: "Cairo Airport",
+        dropoffLocation: "Zamalek",
+        scheduledAt: SCHEDULED_AT,
+        passengers: 5,
+        luggage: 4,
+      };
+
+      const beforeRes = await request(testApp)
+        .post("/api/v1/booking/search")
+        .send(searchPayload);
+      expect(beforeRes.status).toBe(200);
+      const beforeSuv = beforeRes.body.data.classes.find(
+        (item: { slug: string }) => item.slug === "executive-suv",
+      );
+      expect(beforeSuv.availableUnits).toBe(1);
+
+      const token = signAuthToken(
+        { sub: user.id, tokenVersion: 0 },
+        { secret: env.JWT_SECRET, expiresIn: env.JWT_EXPIRES_IN },
+      );
+      const cancelRes = await request(testApp)
+        .post(`/api/v1/account/bookings/${trip.reference}/cancel`)
+        .set("Cookie", `${env.COOKIE_NAME}=${token}`);
+      expect(cancelRes.status).toBe(200);
+      expect(cancelRes.body.data.booking.status).toBe("cancelled");
+      expect(cancelRes.body.data.booking.paymentStatus).toBe("paid");
+
+      const afterRes = await request(testApp)
+        .post("/api/v1/booking/search")
+        .send(searchPayload);
+      expect(afterRes.status).toBe(200);
+      const afterSuv = afterRes.body.data.classes.find(
+        (item: { slug: string }) => item.slug === "executive-suv",
+      );
+      expect(afterSuv.availableUnits).toBe(2);
+      expect(
+        afterSuv.models.every(
+          (model: { available: boolean }) => model.available,
+        ),
+      ).toBe(true);
     });
   });
 

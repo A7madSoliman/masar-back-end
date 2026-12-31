@@ -240,6 +240,7 @@ describe("MASAR Postman collection & environment artifacts", () => {
       "GET /api/v1/account/overview",
       "GET /api/v1/account/bookings",
       "GET /api/v1/account/bookings/:param",
+      "POST /api/v1/account/bookings/:param/cancel",
       "GET /api/v1/account/receipts",
       "GET /api/v1/account/receipts/:param",
       "GET /api/v1/account/profile",

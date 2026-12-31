@@ -262,6 +262,39 @@ describe("BE-006 Corporate Members Governance, Invites & Concurrency", () => {
     expect(filteredRes.status).toBe(200);
     expect(filteredRes.body.data.members).toHaveLength(1);
     expect(filteredRes.body.data.summary.total).toBe(2);
+
+    // Symbols-only searches short-circuit to zero rows while preserving summary
+    for (const search of ["-", "---", "!!!", "%", "_", ".", "@"]) {
+      const symbolsRes = await request(testApp)
+        .get("/api/v1/corporate/members")
+        .query({ search })
+        .set("Cookie", admin.cookie);
+      expect(symbolsRes.status, `members search=${search}`).toBe(200);
+      expect(symbolsRes.body.data.members).toEqual([]);
+      expect(symbolsRes.body.data.pagination).toEqual({
+        page: 1,
+        limit: 20,
+        total: 0,
+        totalPages: 0,
+      });
+      expect(symbolsRes.body.data.summary.total).toBe(2);
+    }
+
+    const scriptMembersRes = await request(testApp)
+      .get("/api/v1/corporate/members")
+      .query({ search: "<script>" })
+      .set("Cookie", admin.cookie);
+    expect(scriptMembersRes.status).toBe(200);
+    expect(scriptMembersRes.body.data.members).toEqual([]);
+    expect(scriptMembersRes.body.data.pagination.total).toBe(0);
+
+    const whitespaceMembersRes = await request(testApp)
+      .get("/api/v1/corporate/members")
+      .query({ search: "   " })
+      .set("Cookie", admin.cookie);
+    expect(whitespaceMembersRes.status).toBe(200);
+    expect(whitespaceMembersRes.body.data.members).toHaveLength(2);
+    expect(whitespaceMembersRes.body.data.pagination.total).toBe(2);
   });
 
   it("handles invite creation, duplicate errors, no email enumeration, per-org token isolation, cooldown, and explicit accept", async () => {
