@@ -4,13 +4,14 @@ import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { seedCatalog } from "../prisma/seed-catalog.js";
 import { createApp } from "../src/app.js";
-import { envSchema } from "../src/config/env.js";
+import { env, envSchema } from "../src/config/env.js";
 import { disconnectPrisma, prisma } from "../src/config/prisma.js";
 import type { GoogleIdTokenVerifier } from "../src/services/auth.service.js";
 import type {
   CorporateInviteDispatcher,
   OtpDispatcher,
 } from "../src/services/notification.service.js";
+import { hashOtpCode } from "../src/utils/crypto.js";
 import { parseProtectedDemoEmails } from "../src/utils/demo-account.js";
 
 describe("Protected portfolio demo account runtime guards (PROTECTED_DEMO_EMAILS)", () => {
@@ -314,34 +315,109 @@ describe("Protected portfolio demo account runtime guards (PROTECTED_DEMO_EMAILS
       expect(afterUser.tokenVersion).toBe(beforeUser.tokenVersion);
     });
 
-    it("blocks forgot-password SMTP/token creation, reset-password, and verify-email resend", async () => {
+    it("keeps protected recovery indistinguishable from a non-existing email while blocking OTP, SMTP, tokens, legacy-token reset, and verify-email resend", async () => {
       otpSpy.mockClear();
+      const missingEmail = `missing.${suffix}@masar.test`;
 
       const forgotRes = await request(app)
         .post("/api/v1/auth/forgot-password")
         .send({ email: demoEmail });
+      const missingForgotRes = await request(app)
+        .post("/api/v1/auth/forgot-password")
+        .send({ email: missingEmail });
       expect(forgotRes.status).toBe(200);
+      expect(missingForgotRes.status).toBe(200);
+      expect(forgotRes.body).toEqual(missingForgotRes.body);
       expect(otpSpy).not.toHaveBeenCalled();
 
       const tokens = await prisma.verificationToken.count({
-        where: { email: demoEmail, purpose: "password_reset" },
+        where: {
+          email: { in: [demoEmail, missingEmail] },
+          purpose: "password_reset",
+        },
       });
       expect(tokens).toBe(0);
 
-      const resetRes = await request(app)
-        .post("/api/v1/auth/reset-password")
-        .send({
-          email: demoEmail,
-          code: "123456",
-          newPassword: "NewPassword99!",
-        });
-      expect(resetRes.status).toBe(403);
-      expect(resetRes.body.data.code).toBe("DEMO_ACCOUNT_RESTRICTED");
-
       const agent = request.agent(app);
-      await agent
+      const loginBefore = await agent
         .post("/api/v1/auth/login")
         .send({ email: demoEmail, password: demoPassword });
+      expect(loginBefore.status).toBe(200);
+
+      const resetBody = {
+        email: demoEmail,
+        code: "123456",
+        newPassword: "NewPassword99!",
+      };
+      const resetRes = await agent
+        .post("/api/v1/auth/reset-password")
+        .send(resetBody);
+      const missingResetRes = await request(app)
+        .post("/api/v1/auth/reset-password")
+        .send({ ...resetBody, email: missingEmail });
+      expect(resetRes.status).toBe(400);
+      expect(resetRes.body.data.code).toBe("INVALID_OR_EXPIRED_CODE");
+      expect(missingResetRes.status).toBe(400);
+      expect(resetRes.body).toEqual(missingResetRes.body);
+
+      // Existing demo session and password remain intact and usable.
+      expect((await agent.get("/api/v1/auth/me")).status).toBe(200);
+      const loginAfter = await request(app)
+        .post("/api/v1/auth/login")
+        .send({ email: demoEmail, password: demoPassword });
+      expect(loginAfter.status).toBe(200);
+
+      // Even a pre-existing legacy reset token cannot change the demo password
+      // or consume attempts.
+      const legacyCode = "654321";
+      const legacyToken = await prisma.verificationToken.create({
+        data: {
+          userId: demoUserId,
+          email: demoEmail,
+          purpose: "password_reset",
+          tokenHash: hashOtpCode({
+            purpose: "password_reset",
+            email: demoEmail,
+            code: legacyCode,
+            pepper: env.OTP_PEPPER,
+          }),
+          expiresAt: new Date(Date.now() + 60_000),
+        },
+        select: { id: true },
+      });
+      try {
+        const beforeUser = await prisma.user.findUniqueOrThrow({
+          where: { id: demoUserId },
+          select: { passwordHash: true, tokenVersion: true },
+        });
+
+        const legacyResetRes = await agent
+          .post("/api/v1/auth/reset-password")
+          .send({
+            email: demoEmail,
+            code: legacyCode,
+            newPassword: "LegacyBypass99!",
+          });
+        expect(legacyResetRes.status).toBe(400);
+        expect(legacyResetRes.body.data.code).toBe("INVALID_OR_EXPIRED_CODE");
+
+        const afterUser = await prisma.user.findUniqueOrThrow({
+          where: { id: demoUserId },
+          select: { passwordHash: true, tokenVersion: true },
+        });
+        expect(afterUser).toEqual(beforeUser);
+        expect(
+          await prisma.verificationToken.findUniqueOrThrow({
+            where: { id: legacyToken.id },
+            select: { consumedAt: true, attempts: true },
+          }),
+        ).toEqual({ consumedAt: null, attempts: 0 });
+        expect((await agent.get("/api/v1/auth/me")).status).toBe(200);
+      } finally {
+        await prisma.verificationToken.delete({
+          where: { id: legacyToken.id },
+        });
+      }
 
       const resendRes = await agent.post("/api/v1/auth/verify-email/resend");
       expect(resendRes.status).toBe(403);

@@ -526,6 +526,15 @@ describe("BE-002 Single Identity Authentication & Session Security", () => {
         newPassword: "NewPassword456",
       });
     expect(wrongResetRes.status).toBe(400);
+    const missingResetRes = await request(testApp)
+      .post("/api/v1/auth/reset-password")
+      .send({
+        email: "missing@auth-test.example",
+        code: wrongOtp,
+        newPassword: "NewPassword456",
+      });
+    expect(missingResetRes.status).toBe(400);
+    expect(wrongResetRes.body).toEqual(missingResetRes.body);
 
     const resetRes = await request(testApp)
       .post("/api/v1/auth/reset-password")

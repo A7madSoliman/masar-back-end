@@ -415,7 +415,7 @@ describe("BE-004 Checkout Reconciliation, Request Fingerprints & P2002 Races", (
     const paymentMethod: PaymentMethodInput = {
       type: "card",
       brand: "visa",
-      last4: "4242",
+      last4: "9876",
       token,
     };
 
@@ -424,6 +424,14 @@ describe("BE-004 Checkout Reconciliation, Request Fingerprints & P2002 Races", (
       body: { paymentMethod, simulateOutcome: "success" },
     });
     expect(firstRes.status).toBe(201);
+    expect(firstRes.body.data.payment.card).toEqual({
+      brand: "visa",
+      last4: "9876",
+    });
+    expect(firstRes.body.data.receipt.snapshot).toMatchObject({
+      cardBrand: "visa",
+      cardLast4: "9876",
+    });
 
     const expectedFingerprint = buildCheckoutRequestFingerprint({
       holdId,
@@ -497,7 +505,7 @@ describe("BE-004 Checkout Reconciliation, Request Fingerprints & P2002 Races", (
         paymentMethod: {
           type: "card",
           brand: "visa",
-          last4: "4242",
+          last4: "9876",
           token: "tok_other_value_456",
         },
         simulateOutcome: "failure",
@@ -505,6 +513,10 @@ describe("BE-004 Checkout Reconciliation, Request Fingerprints & P2002 Races", (
     });
     expect(legacyReplay.status).toBe(200);
     expect(legacyReplay.body.data.idempotentReplay).toBe(true);
+    expect(legacyReplay.body.data.payment.card).toEqual({
+      brand: "visa",
+      last4: "9876",
+    });
 
     const legacyMismatch = await checkoutViaApi(testApp, holdId, key, {
       cookie: personalUserA.cookie,
