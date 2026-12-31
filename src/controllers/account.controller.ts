@@ -68,6 +68,13 @@ export function createAccountController(options: AccountControllerOptions) {
     res.status(200).json(jsendSuccess(result));
   };
 
+  const cancelBooking: RequestHandler = async (req: Request, res: Response) => {
+    const userId = getAuthenticatedUserId(req);
+    const params = getValidatedParams<AccountBookingParams>(req);
+    const result = await accountService.cancelBooking(userId, params.reference);
+    res.status(200).json(jsendSuccess(result));
+  };
+
   const listReceipts: RequestHandler = async (req: Request, res: Response) => {
     const userId = getAuthenticatedUserId(req);
     const query = getValidatedQuery<ListAccountReceiptsQuery>(req);
@@ -117,6 +124,7 @@ export function createAccountController(options: AccountControllerOptions) {
     getOverview,
     listBookings,
     getBookingDetail,
+    cancelBooking,
     listReceipts,
     getReceiptDetail,
     getProfile,
