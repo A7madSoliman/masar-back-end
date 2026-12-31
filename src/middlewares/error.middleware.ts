@@ -4,7 +4,7 @@ import type {
   Request,
   Response,
 } from "express";
-import { z, ZodError } from "zod";
+import { ZodError } from "zod";
 import { env } from "../config/env.js";
 import { AppError } from "../utils/app-error.js";
 import { jsendError, jsendFail } from "../utils/jsend.js";
@@ -151,14 +151,21 @@ export function createErrorMiddleware(
 
   return (err: unknown, req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof ZodError) {
-      const flattened = z.flattenError(err);
-      const hasFieldErrors = Object.keys(flattened.fieldErrors).length > 0;
-      const firstFormError = flattened.formErrors[0];
+      const fieldErrors: Record<string, string[]> = {};
+      const formErrors: string[] = [];
+      for (const issue of err.issues) {
+        if (issue.path.length === 0) {
+          formErrors.push(issue.message);
+          continue;
+        }
+        const key = issue.path.map((segment) => String(segment)).join(".");
+        (fieldErrors[key] ??= []).push(issue.message);
+      }
+      const hasFieldErrors = Object.keys(fieldErrors).length > 0;
+      const firstFormError = formErrors[0];
       const fields: Record<string, string[] | undefined> = {
-        ...flattened.fieldErrors,
-        ...(flattened.formErrors.length > 0
-          ? { _form: flattened.formErrors }
-          : {}),
+        ...fieldErrors,
+        ...(formErrors.length > 0 ? { _form: formErrors } : {}),
       };
 
       res.status(400).json(

@@ -721,6 +721,164 @@ describe("BE-004 Atomic Prepaid Checkout, Auth, Idempotency & Concurrency", () =
     });
   });
 
+  describe("Payment Card Metadata Validation & Receipt Truthfulness", () => {
+    it("rejects invalid or missing last4 with 400 VALIDATION_ERROR at paymentMethod.last4 before opening any payment intent", async () => {
+      const holdRes = await createHoldViaApi(testApp, {}, personalUserA.cookie);
+      expect(holdRes.status).toBe(201);
+      const holdId = holdRes.body.data.hold.id as string;
+
+      const invalidPaymentMethods: Array<Record<string, unknown>> = [
+        { type: "card", brand: "visa", last4: "12ab" },
+        { type: "card", brand: "visa", last4: "12" },
+        { type: "card", brand: "visa", last4: "" },
+        { type: "card", brand: "visa" },
+      ];
+
+      for (const [index, paymentMethod] of invalidPaymentMethods.entries()) {
+        const res = await request(testApp)
+          .post("/api/v1/booking/payments")
+          .set("Cookie", personalUserA.cookie)
+          .set(
+            "Idempotency-Key",
+            `${TEST_IDEMPOTENCY_PREFIX}invalid-card-${index}`,
+          )
+          .send({ holdId, paymentMethod });
+
+        expect(res.status, JSON.stringify(paymentMethod)).toBe(400);
+        expect(res.body.status).toBe("fail");
+        expect(res.body.data.code).toBe("VALIDATION_ERROR");
+        expect(
+          res.body.data.fields?.["paymentMethod.last4"],
+          JSON.stringify(paymentMethod),
+        ).toEqual(["last4 must be exactly 4 digits"]);
+      }
+
+      const [paymentCount, hold] = await Promise.all([
+        prisma.payment.count({ where: { bookingHoldId: holdId } }),
+        prisma.bookingHold.findUniqueOrThrow({
+          where: { id: holdId },
+          select: { status: true },
+        }),
+      ]);
+      expect(paymentCount).toBe(0);
+      expect(hold.status).toBe("active");
+    });
+
+    it("persists and replays the actual card last4 on payment, receipt snapshot, and idempotent retries", async () => {
+      const holdRes = await createHoldViaApi(testApp, {}, personalUserA.cookie);
+      expect(holdRes.status).toBe(201);
+      const holdId = holdRes.body.data.hold.id as string;
+      const key = `${TEST_IDEMPOTENCY_PREFIX}truthful-5555`;
+      const body = {
+        paymentMethod: { type: "card", brand: "mastercard", last4: "5555" },
+      };
+
+      const firstRes = await checkoutViaApi(testApp, holdId, key, {
+        cookie: personalUserA.cookie,
+        body,
+      });
+      expect(firstRes.status).toBe(201);
+      expect(firstRes.body.data.payment.card).toEqual({
+        brand: "mastercard",
+        last4: "5555",
+      });
+      expect(firstRes.body.data.receipt.snapshot).toMatchObject({
+        cardBrand: "mastercard",
+        cardLast4: "5555",
+      });
+
+      const storedReceipt = await prisma.receipt.findFirstOrThrow({
+        where: { trip: { bookingHoldId: holdId } },
+        select: { snapshotJson: true },
+      });
+      expect(storedReceipt.snapshotJson).toMatchObject({
+        cardBrand: "mastercard",
+        cardLast4: "5555",
+      });
+      expect(JSON.stringify(storedReceipt.snapshotJson)).not.toContain("4242");
+
+      const replayRes = await checkoutViaApi(testApp, holdId, key, {
+        cookie: personalUserA.cookie,
+        body,
+      });
+      expect(replayRes.status).toBe(200);
+      expect(replayRes.body.data.idempotentReplay).toBe(true);
+      expect(replayRes.body.data.payment.card).toEqual({
+        brand: "mastercard",
+        last4: "5555",
+      });
+      expect(replayRes.body.data.receipt.snapshot).toMatchObject({
+        cardBrand: "mastercard",
+        cardLast4: "5555",
+      });
+
+      const secondHoldRes = await createHoldViaApi(
+        testApp,
+        { vehicleModelId: "bmw-5-series" },
+        personalUserA.cookie,
+      );
+      expect(secondHoldRes.status).toBe(201);
+      const secondRes = await checkoutViaApi(
+        testApp,
+        secondHoldRes.body.data.hold.id as string,
+        `${TEST_IDEMPOTENCY_PREFIX}truthful-9876`,
+        {
+          cookie: personalUserA.cookie,
+          body: {
+            paymentMethod: { type: "card", brand: "amex", last4: "9876" },
+          },
+        },
+      );
+      expect(secondRes.status).toBe(201);
+      expect(secondRes.body.data.payment.card).toEqual({
+        brand: "amex",
+        last4: "9876",
+      });
+      expect(secondRes.body.data.receipt.snapshot).toMatchObject({
+        cardBrand: "amex",
+        cardLast4: "9876",
+      });
+    });
+
+    it("keeps card-less checkout truthful with null card metadata and no fabricated 4242", async () => {
+      const holdRes = await createHoldViaApi(testApp, {}, personalUserA.cookie);
+      expect(holdRes.status).toBe(201);
+      const holdId = holdRes.body.data.hold.id as string;
+      const key = `${TEST_IDEMPOTENCY_PREFIX}cardless-truthful`;
+
+      const firstRes = await checkoutViaApi(testApp, holdId, key, {
+        cookie: personalUserA.cookie,
+      });
+      expect(firstRes.status).toBe(201);
+      expect(firstRes.body.data.payment.card).toBeNull();
+      expect(firstRes.body.data.receipt.snapshot).toMatchObject({
+        cardBrand: null,
+        cardLast4: null,
+      });
+
+      const storedReceipt = await prisma.receipt.findFirstOrThrow({
+        where: { trip: { bookingHoldId: holdId } },
+        select: { snapshotJson: true },
+      });
+      expect(storedReceipt.snapshotJson).toMatchObject({
+        cardBrand: null,
+        cardLast4: null,
+      });
+      expect(JSON.stringify(storedReceipt.snapshotJson)).not.toContain("4242");
+
+      const replayRes = await checkoutViaApi(testApp, holdId, key, {
+        cookie: personalUserA.cookie,
+      });
+      expect(replayRes.status).toBe(200);
+      expect(replayRes.body.data.idempotentReplay).toBe(true);
+      expect(replayRes.body.data.payment.card).toBeNull();
+      expect(replayRes.body.data.receipt.snapshot).toMatchObject({
+        cardBrand: null,
+        cardLast4: null,
+      });
+    });
+  });
+
   describe("Deterministic Reference Counters", () => {
     it("allocates sequential deterministic trip and receipt references atomically across concurrent checkouts", async () => {
       const holdARes = await createHoldViaApi(

@@ -45,12 +45,17 @@ const ALLOWED_CARD_BRANDS = new Set(["visa", "mastercard", "amex", "card"]);
 
 function extractSafeCardMetadata(
   paymentMethod?: PaymentMethodInput,
-): SafeCardMetadata {
-  const rawBrand = paymentMethod?.brand?.trim().toLowerCase() ?? "visa";
+): SafeCardMetadata | null {
+  if (!paymentMethod) {
+    return null;
+  }
+  const rawLast4 = paymentMethod.last4?.trim() ?? "";
+  if (!/^\d{4}$/.test(rawLast4)) {
+    return null;
+  }
+  const rawBrand = paymentMethod.brand?.trim().toLowerCase() ?? "card";
   const brand = ALLOWED_CARD_BRANDS.has(rawBrand) ? rawBrand : "card";
-  const rawLast4 = paymentMethod?.last4?.trim() ?? "";
-  const last4 = /^\d{4}$/.test(rawLast4) ? rawLast4 : "4242";
-  return { brand, last4 };
+  return { brand, last4: rawLast4 };
 }
 
 /**

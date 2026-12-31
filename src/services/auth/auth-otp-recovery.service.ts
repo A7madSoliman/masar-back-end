@@ -297,11 +297,6 @@ export function createAuthOtpRecoveryActions(
         "If an account with that email exists, a password reset code has been sent.",
     };
 
-    if (isProtectedDemoEmail(email, protectedDemoEmails)) {
-      // Return the identical generic 200 without creating tokens or calling SMTP.
-      return genericResponse;
-    }
-
     const dispatchPayload = await prisma.$transaction(async (tx) => {
       const lockedUsers = await tx.$queryRaw<
         Array<{ id: string; email: string }>
@@ -309,6 +304,12 @@ export function createAuthOtpRecoveryActions(
 
       const user = lockedUsers[0];
       if (!user) {
+        return null;
+      }
+
+      // Protected demo accounts follow the same lookup shape as non-existing
+      // accounts, but never generate tokens or trigger OTP/SMTP dispatch.
+      if (isProtectedDemoEmail(user.email, protectedDemoEmails)) {
         return null;
       }
 
@@ -384,8 +385,10 @@ export function createAuthOtpRecoveryActions(
     input: ResetPasswordBody,
   ): Promise<{ message: string }> {
     if (isProtectedDemoEmail(input.email, protectedDemoEmails)) {
-      throw createDemoAccountRestrictedError(
-        "Password reset is disabled for the shared portfolio demo account",
+      // Stay indistinguishable from a non-existing email or wrong code during
+      // recovery; never look up, consume, or create a reset token.
+      throw createInvalidOrExpiredCodeError(
+        "Reset code is invalid or has expired",
       );
     }
 
@@ -452,11 +455,15 @@ export function createAuthOtpRecoveryActions(
       // Acquire users lock before verification_tokens to prevent lock-order deadlocks
       // with concurrent forgotPassword requests.
       const lockedUsers = await tx.$queryRaw<
-        Array<{ id: string }>
-      >`SELECT id FROM users WHERE email = ${input.email} FOR UPDATE`;
+        Array<{ id: string; email: string }>
+      >`SELECT id, email FROM users WHERE email = ${input.email} FOR UPDATE`;
 
       const lockedUser = lockedUsers[0];
-      if (!lockedUser || lockedUser.id !== targetUserId) {
+      if (
+        !lockedUser ||
+        lockedUser.id !== targetUserId ||
+        isProtectedDemoEmail(lockedUser.email, protectedDemoEmails)
+      ) {
         throw createInvalidOrExpiredCodeError(
           "Reset code is invalid or has expired",
         );

@@ -7,6 +7,7 @@ import {
   strongPasswordSchema,
 } from "../src/validators/auth.validator.js";
 import {
+  bookingCheckoutBodySchema,
   bookingRevalidateBodySchema,
   bookingSearchBodySchema,
   createBookingHoldBodySchema,
@@ -332,6 +333,63 @@ describe("Frontend validator parity (PR #44)", () => {
     expect(updateProfileBodySchema.safeParse({ fullName: "Ali" }).success).toBe(
       true,
     );
+  });
+
+  it("requires a strict 4-digit paymentMethod.last4 whenever paymentMethod is supplied", () => {
+    const baseCheckout = {
+      holdId: "00000000-0000-4000-8000-000000000001",
+    };
+
+    // Backward-compatible cardless checkout remains valid.
+    expect(bookingCheckoutBodySchema.safeParse(baseCheckout).success).toBe(
+      true,
+    );
+
+    const validWithBrand = bookingCheckoutBodySchema.safeParse({
+      ...baseCheckout,
+      paymentMethod: { type: "card", brand: "mastercard", last4: "5555" },
+    });
+    expect(validWithBrand.success).toBe(true);
+    if (validWithBrand.success) {
+      expect(validWithBrand.data.paymentMethod?.last4).toBe("5555");
+    }
+
+    const trimmedValid = bookingCheckoutBodySchema.safeParse({
+      ...baseCheckout,
+      paymentMethod: { type: "card", last4: " 9876 " },
+    });
+    expect(trimmedValid.success).toBe(true);
+    if (trimmedValid.success) {
+      expect(trimmedValid.data.paymentMethod?.last4).toBe("9876");
+    }
+
+    const invalidLast4Values = ["12ab", "12", "12345", "", "   "];
+    for (const last4 of invalidLast4Values) {
+      const result = bookingCheckoutBodySchema.safeParse({
+        ...baseCheckout,
+        paymentMethod: { type: "card", brand: "visa", last4 },
+      });
+      expect(result.success, `last4=${JSON.stringify(last4)}`).toBe(false);
+      if (!result.success) {
+        const issue = result.error.issues.find(
+          (item) => item.path.join(".") === "paymentMethod.last4",
+        );
+        expect(issue?.message).toBe("last4 must be exactly 4 digits");
+      }
+    }
+
+    const missingLast4 = bookingCheckoutBodySchema.safeParse({
+      ...baseCheckout,
+      paymentMethod: { type: "card", brand: "visa" },
+    });
+    expect(missingLast4.success).toBe(false);
+    if (!missingLast4.success) {
+      expect(
+        missingLast4.error.issues.some(
+          (item) => item.path.join(".") === "paymentMethod.last4",
+        ),
+      ).toBe(true);
+    }
   });
 
   it("rejects identical point-to-point pickup and dropoff locations", () => {

@@ -188,6 +188,7 @@ Public read-only endpoint returning the active fleet capacity envelope. It power
 - **Authenticated booking holds** authoritatively persist the session account's normalized `users.email` as `contactEmail`, ignoring any client-supplied value. Guest holds keep using the validated guest `contactEmail` and `guestHoldToken`.
 - **Identical point-to-point locations** are rejected with `400 VALIDATION_ERROR` and `fields.dropoffLocation = ["Pickup and dropoff locations must be different"]`. Comparison uses NFKC, trim, collapsed whitespace, and lowercase; the optional hourly `dropoffLocation` is not subject to this check.
 - **Selected-class capacity failures** return the existing `422 CAPACITY_EXCEEDED` plus `fields.passengers` and/or `fields.luggage` containing the selected vehicle class's actual maxima. Search itself keeps its existing `200` / `emptyReason: "capacity"` contract.
+- **Payment card metadata:** `POST /api/v1/booking/payments` keeps `paymentMethod` optional for backward-compatible card-less checkout. Whenever `paymentMethod` is supplied, `last4` is required, trimmed, and must match exactly 4 ASCII digits (`/^\d{4}$/`). Missing or malformed values (`"12ab"`, `"12"`, `""`, or omitted) return `400 VALIDATION_ERROR` with `fields["paymentMethod.last4"] = ["last4 must be exactly 4 digits"]` before any payment intent is created. The simulated gateway never fabricates `"4242"` or a default `"visa"` brand: card-less or invalid metadata yields `card: null`, valid metadata is persisted verbatim in `payment.card` and the receipt snapshot (with neutral `"card"` when brand is omitted), and idempotent replay returns the stored metadata. Fare checks, `quotedFareCents`, and idempotency semantics are unchanged.
 
 ---
 
@@ -200,10 +201,11 @@ Configured via optional comma-separated `PROTECTED_DEMO_EMAILS` (empty by defaul
   - `POST /api/v1/auth/google` — prevents Google sign-in, `googleSub` linking, or unverified `passwordHash` clearing on protected demo emails.
   - `POST /api/v1/account/change-password` — prevents shared password lockout.
   - `PATCH /api/v1/account/profile` — prevents shared profile defacement.
-  - `POST /api/v1/auth/reset-password` and `POST /api/v1/auth/verify-email/resend` — blocks recovery/OTP abuse.
+  - `POST /api/v1/auth/verify-email/resend` — blocks OTP abuse (reset-password uses the unified non-enumerating response described below).
   - `POST /api/v1/corporate/members/invite` and `POST /api/v1/corporate/members/:memberId/resend-invite` — blocks both protected demo actors AND protected demo targets (zero DB mutation, zero SMTP dispatch) to prevent external SMTP spam and cross-org invitation abuse.
   - `PATCH /api/v1/corporate/members/:memberId/role`, `POST /api/v1/corporate/members/:memberId/disable`, and `POST /api/v1/corporate/members/:memberId/reactivate` when targeting a protected member — evaluated before status-transition checks as defense-in-depth alongside `LAST_ACTIVE_ADMIN`.
 - **Silent / Non-Disruptive Guards:**
-  - `POST /api/v1/auth/forgot-password` — returns the identical generic `200 OK` message immediately without creating a `verification_tokens` row or invoking SMTP.
+  - `POST /api/v1/auth/forgot-password` — runs the same read-only user lookup shape as a non-existing email, then returns the identical generic `200 OK` message without creating or rotating a `verification_tokens` row and without invoking SMTP for protected demo emails.
+  - `POST /api/v1/auth/reset-password` — returns the identical `400 INVALID_OR_EXPIRED_CODE` (`"Reset code is invalid or has expired"`) response as a non-existing email or wrong code, before any token consumption or `passwordHash`/`tokenVersion` mutation. Even a pre-existing legacy reset token cannot reset a protected demo password.
   - `POST /api/v1/auth/logout` — clears only the caller's `masar_session` cookie without incrementing `users.token_version`, so one portfolio visitor signing out never kicks out concurrent visitors.
 - **Unrestricted for Demo Visitors:** `POST /api/v1/auth/login`, all `GET` endpoints, simulated booking holds/checkouts/receipts, and managing non-protected synthetic members.

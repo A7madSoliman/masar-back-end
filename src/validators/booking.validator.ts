@@ -271,10 +271,9 @@ export const bookingCheckoutBodySchema = z.object({
       type: z.literal("card").default("card"),
       brand: z.enum(["visa", "mastercard", "amex", "card"]).optional(),
       last4: z
-        .string()
+        .string({ error: "last4 must be exactly 4 digits" })
         .trim()
-        .regex(/^\d{4}$/, "last4 must be exactly 4 digits")
-        .optional(),
+        .regex(/^\d{4}$/, "last4 must be exactly 4 digits"),
       token: z.string().trim().min(1).max(128).optional(),
     })
     .optional(),
