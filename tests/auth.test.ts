@@ -753,6 +753,59 @@ describe("BE-002 Single Identity Authentication & Session Security", () => {
     );
   });
 
+  it("Google auth does not rename an existing google_sub-linked account on subsequent sign-in", async () => {
+    const displayNameByToken = new Map([
+      ["first-google-token", "Original Google Name"],
+      ["second-google-token", "Changed Google Name"],
+    ]);
+    const googleApp = createApp({
+      nodeEnv: "test",
+      frontendOrigin: "http://localhost:3000",
+      enableRateLimit: false,
+      auth: {
+        googleClientId: "test-google-client-id.apps.googleusercontent.com",
+        verifyGoogleIdToken: async (idToken) => {
+          const fullName = displayNameByToken.get(idToken);
+          if (!fullName) {
+            throw new Error(`Unexpected token: ${idToken}`);
+          }
+          return {
+            sub: "google-sub-stable-name",
+            email: "stable.google@auth-test.example",
+            fullName,
+            emailVerified: true,
+          };
+        },
+      },
+    });
+
+    const firstRes = await request(googleApp)
+      .post("/api/v1/auth/google")
+      .send({ idToken: "first-google-token" });
+    expect(firstRes.status).toBe(200);
+    expect(firstRes.body.data.user.fullName).toBe("Original Google Name");
+
+    const secondRes = await request(googleApp)
+      .post("/api/v1/auth/google")
+      .send({ idToken: "second-google-token" });
+    expect(secondRes.status).toBe(200);
+    expect(secondRes.body.data.user).toMatchObject({
+      email: "stable.google@auth-test.example",
+      fullName: "Original Google Name",
+      emailVerified: true,
+    });
+
+    const dbUser = await prisma.user.findUniqueOrThrow({
+      where: { email: "stable.google@auth-test.example" },
+      select: { fullName: true, googleSub: true },
+    });
+    expect(dbUser).toEqual({
+      fullName: "Original Google Name",
+      googleSub: "google-sub-stable-name",
+    });
+    expect(isValidPersonName(dbUser.fullName)).toBe(true);
+  });
+
   it("enforces stricter JSend 429 rate limiting on auth mutations", async () => {
     const rateLimitedApp = createApp({
       nodeEnv: "test",

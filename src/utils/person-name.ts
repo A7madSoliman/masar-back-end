@@ -1,11 +1,16 @@
 /**
- * Person names accept Arabic and Latin letters plus combining marks for
- * decomposed accents and Arabic tashkeel, with single internal spaces,
- * hyphens, or apostrophes between letter runs. Digits, code fragments,
- * markup characters, emoji, control characters, non-Arabic/non-Latin
- * scripts, and all other symbols are rejected.
+ * Person names accept standard Arabic and Latin BMP letters plus Latin/French
+ * diacritic and Arabic tashkeel combining marks, with single internal spaces,
+ * hyphens, or apostrophes between letter runs. Fullwidth Latin, Arabic
+ * mathematical/presentation forms, modifier letters, lookalike symbols,
+ * foreign combining marks, digits, code fragments, markup characters, emoji,
+ * control characters, non-Arabic/non-Latin scripts, and all other symbols are
+ * rejected.
  */
-const PERSON_NAME_LETTER_RUN_SOURCE = String.raw`(?:(?=[\p{Script=Arabic}\p{Script=Latin}])[\p{L}]\p{M}*)+`;
+const PERSON_NAME_STANDARD_LETTER_CLASS = String.raw`[\u0041-\u005A\u0061-\u007A\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u1E00-\u1EFF\u0621-\u063A\u0641-\u064A\u0671-\u06D3\u06D5]`;
+const PERSON_NAME_BASE_LETTER_SOURCE = String.raw`(?=[\p{Script=Arabic}\p{Script=Latin}])(?=[\p{L}])(?![\p{Lm}])${PERSON_NAME_STANDARD_LETTER_CLASS}`;
+const PERSON_NAME_COMBINING_MARK_SOURCE = String.raw`[\u0300-\u036F\u064B-\u065F\u0670]`;
+const PERSON_NAME_LETTER_RUN_SOURCE = String.raw`(?:${PERSON_NAME_BASE_LETTER_SOURCE}${PERSON_NAME_COMBINING_MARK_SOURCE}*)+`;
 
 export const PERSON_NAME_PATTERN = new RegExp(
   `^${PERSON_NAME_LETTER_RUN_SOURCE}(?:[ \\-'’]${PERSON_NAME_LETTER_RUN_SOURCE})*$`,
@@ -18,9 +23,14 @@ export const PERSON_NAME_CHARACTER_MESSAGE =
 export const PERSON_NAME_MIN_LENGTH = 3;
 export const PERSON_NAME_MAX_LENGTH = 80;
 
-const ARABIC_OR_LATIN_LETTER_PATTERN =
-  /^(?=[\p{Script=Arabic}\p{Script=Latin}])[\p{L}]$/u;
-const COMBINING_MARK_PATTERN = /^\p{M}$/u;
+const PERSON_NAME_BASE_LETTER_PATTERN = new RegExp(
+  `^${PERSON_NAME_BASE_LETTER_SOURCE}$`,
+  "u",
+);
+const PERSON_NAME_COMBINING_MARK_PATTERN = new RegExp(
+  `^${PERSON_NAME_COMBINING_MARK_SOURCE}$`,
+  "u",
+);
 const ALLOWED_NAME_SEPARATORS = new Set([" ", "-", "'", "’"]);
 const FALLBACK_PERSON_NAME = "MASAR User";
 
@@ -49,10 +59,10 @@ function stripDisallowedNameCharacters(value: string): string {
   let hasBaseLetter = false;
 
   for (const char of value) {
-    if (ARABIC_OR_LATIN_LETTER_PATTERN.test(char)) {
+    if (PERSON_NAME_BASE_LETTER_PATTERN.test(char)) {
       output += char;
       hasBaseLetter = true;
-    } else if (COMBINING_MARK_PATTERN.test(char)) {
+    } else if (PERSON_NAME_COMBINING_MARK_PATTERN.test(char)) {
       if (hasBaseLetter) {
         output += char;
       }
