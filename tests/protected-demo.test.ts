@@ -362,6 +362,15 @@ describe("Protected portfolio demo account runtime guards (PROTECTED_DEMO_EMAILS
       expect(profileRes.status).toBe(403);
       expect(profileRes.body.data.code).toBe("DEMO_ACCOUNT_RESTRICTED");
 
+      const immutableEmailRes = await agent
+        .patch("/api/v1/account/profile")
+        .send({ email: demoEmail });
+      expect(immutableEmailRes.status).toBe(400);
+      expect(immutableEmailRes.body.data.code).toBe("VALIDATION_ERROR");
+      expect(immutableEmailRes.body.data.fields.email).toEqual([
+        "Email address cannot be changed",
+      ]);
+
       const changePwRes = await agent
         .post("/api/v1/account/change-password")
         .send({

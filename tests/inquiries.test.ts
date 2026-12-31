@@ -297,6 +297,10 @@ describe("BE-007 Contact Inquiries API & End-to-End Mail Wiring", () => {
       { fullName: "A".repeat(81) },
       { fullName: "Eve\r\nBcc: evil@example.com" },
       { fullName: "Eve\nLine2" },
+      { fullName: "Nadia <script>alert(1)</script>" },
+      { fullName: "Nadia123" },
+      { fullName: "Nadia😀" },
+      { fullName: "Nadia\tAdel" },
       { email: "not-an-email" },
       { phone: "01001234567" }, // missing + or 00
       { phone: "+1234567" }, // 7 digits
@@ -336,6 +340,21 @@ describe("BE-007 Contact Inquiries API & End-to-End Mail Wiring", () => {
         message: "M".repeat(2000),
       });
     expect(boundaryMax.status).toBe(201);
+
+    const normalizedNameRes = await request(testApp)
+      .post("/api/v1/inquiries")
+      .send({
+        ...valid,
+        email: `normalized-name${TEST_DOMAIN}`,
+        fullName: "E\u0301lodie Lefèvre",
+        message: "Please normalize and store this supported name.",
+      });
+    expect(normalizedNameRes.status).toBe(201);
+    const normalizedInquiry = await prisma.inquiry.findUniqueOrThrow({
+      where: { id: normalizedNameRes.body.data.inquiry.id },
+      select: { fullName: true },
+    });
+    expect(normalizedInquiry.fullName).toBe("Élodie Lefèvre");
   });
 
   it("counts inquiry message length by Unicode code points to match PostgreSQL length()", async () => {
@@ -464,12 +483,20 @@ describe("BE-007 Contact Inquiries API & End-to-End Mail Wiring", () => {
       },
     });
 
+    const concurrentNames = [
+      "Concurrent Alpha",
+      "Concurrent Bravo",
+      "Concurrent Charlie",
+      "Concurrent Delta",
+      "Concurrent Echo",
+    ];
+
     const responses = await Promise.all(
       Array.from({ length: 5 }, (_, idx) =>
         request(testApp)
           .post("/api/v1/inquiries")
           .send({
-            fullName: `Concurrent User ${idx}`,
+            fullName: concurrentNames[idx],
             email: `concurrent-${idx}${TEST_DOMAIN}`,
             phone: "+201005559999",
             message: `Concurrent submission test number ${idx}.`,

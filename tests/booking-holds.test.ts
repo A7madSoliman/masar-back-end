@@ -87,6 +87,31 @@ describe("BE-004 Booking Holds, Privacy, Caps & Rate Limiting", () => {
       });
     });
 
+    it("uses the authenticated account email authoritatively through checkout", async () => {
+      const holdRes = await createHoldViaApi(
+        testApp,
+        { contactEmail: "tampered@evil.example" },
+        personalUserA.cookie,
+      );
+
+      expect(holdRes.status).toBe(201);
+      expect(holdRes.body.data.hold.contactEmail).toBe(personalUserA.email);
+
+      const holdId = holdRes.body.data.hold.id as string;
+      const checkoutRes = await checkoutViaApi(
+        testApp,
+        holdId,
+        `${TEST_IDEMPOTENCY_PREFIX}session-email`,
+        { cookie: personalUserA.cookie },
+      );
+
+      expect(checkoutRes.status).toBe(201);
+      expect(checkoutRes.body.data.trip.contactEmail).toBe(personalUserA.email);
+      expect(checkoutRes.body.data.receipt.snapshot.contactEmail).toBe(
+        personalUserA.email,
+      );
+    });
+
     it("rejects onDemand hold with vehicleModelId with 422 MODEL_NOT_ALLOWED_FOR_ON_DEMAND", async () => {
       const res = await request(testApp)
         .post("/api/v1/booking/holds")
@@ -230,6 +255,9 @@ describe("BE-004 Booking Holds, Privacy, Caps & Rate Limiting", () => {
         );
 
       expect(createRes.status).toBe(201);
+      expect(createRes.body.data.hold.contactEmail).toBe(
+        `guest${TEST_EMAIL_DOMAIN}`,
+      );
       const holdId = createRes.body.data.hold.id as string;
       const guestHoldToken = createRes.body.data.guestHoldToken as string;
       expect(guestHoldToken).toBeTruthy();

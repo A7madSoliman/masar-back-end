@@ -201,6 +201,20 @@ describe("BE-002 Single Identity Authentication & Session Security", () => {
     expect(invalidRes.body.data.fields.email).toBeDefined();
     expect(invalidRes.body.data.fields.password).toBeDefined();
 
+    const invalidCharactersRes = await request(testApp)
+      .post("/api/v1/auth/signup")
+      .send({
+        fullName: "Nadia <script>alert(1)</script>",
+        email: "person-name@auth-test.example",
+        password: "StrongPassword123",
+      });
+
+    expect(invalidCharactersRes.status).toBe(400);
+    expect(invalidCharactersRes.body.data.code).toBe("VALIDATION_ERROR");
+    expect(invalidCharactersRes.body.data.fields.fullName).toContain(
+      "Full name can contain only letters, spaces, hyphens, and apostrophes",
+    );
+
     const firstRes = await request(testApp).post("/api/v1/auth/signup").send({
       fullName: "Safe User",
       email: "safe@auth-test.example",

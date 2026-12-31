@@ -66,6 +66,7 @@ export function createBookingRouter(
 
   const router = Router();
 
+  router.get("/fleet-capacity", controller.getFleetCapacity);
   router.post(
     "/search",
     validateRequest({ body: bookingSearchBodySchema }),

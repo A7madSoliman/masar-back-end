@@ -618,9 +618,9 @@ describe("BE-005 Personal Account, Bookings & Individual Receipts", () => {
       });
     });
 
-    it("updates fullName and phone while stripping disallowed mass-assignment fields", async () => {
+    it("updates only the editable fullName and phone fields", async () => {
       const user = await createTestUser({
-        emailLocal: "mass-assign",
+        emailLocal: "editable-fields",
         fullName: "Initial Name",
         phone: "+201001234567",
         emailVerified: false,
@@ -628,6 +628,38 @@ describe("BE-005 Personal Account, Bookings & Individual Receipts", () => {
       });
 
       const patchRes = await request(testApp)
+        .patch("/api/v1/account/profile")
+        .set("Cookie", user.cookie)
+        .send({
+          fullName: "Updated Name",
+          phone: "+201009998888",
+        });
+
+      expect(patchRes.status).toBe(200);
+      expect(patchRes.body.data.profile.fullName).toBe("Updated Name");
+      expect(patchRes.body.data.profile.phone).toBe("+201009998888");
+      expect(patchRes.body.data.profile.email).toBe(user.email);
+      expect(patchRes.body.data.profile.emailVerified).toBe(false);
+
+      const persisted = await prisma.user.findUniqueOrThrow({
+        where: { id: user.id },
+      });
+      expect(persisted.fullName).toBe("Updated Name");
+      expect(persisted.phone).toBe("+201009998888");
+      expect(persisted.email).toBe(user.email);
+      expect(persisted.tokenVersion).toBe(2);
+    });
+
+    it("rejects email changes and other mass-assignment fields without mutating the account", async () => {
+      const user = await createTestUser({
+        emailLocal: "profile-email-guard",
+        fullName: "Initial Name",
+        phone: "+201001234567",
+        emailVerified: false,
+        tokenVersion: 2,
+      });
+
+      const tamperedRes = await request(testApp)
         .patch("/api/v1/account/profile")
         .set("Cookie", user.cookie)
         .send({
@@ -642,19 +674,31 @@ describe("BE-005 Personal Account, Bookings & Individual Receipts", () => {
           isActive: false,
         });
 
-      expect(patchRes.status).toBe(200);
-      expect(patchRes.body.data.profile.fullName).toBe("Updated Name");
-      expect(patchRes.body.data.profile.phone).toBe("+201009998888");
-      expect(patchRes.body.data.profile.email).toBe(user.email);
-      expect(patchRes.body.data.profile.emailVerified).toBe(false);
-      expect(patchRes.body.data.profile).not.toHaveProperty("passwordHash");
-      expect(patchRes.body.data.profile).not.toHaveProperty("tokenVersion");
+      expect(tamperedRes.status).toBe(400);
+      expect(tamperedRes.body.data.code).toBe("VALIDATION_ERROR");
+      expect(tamperedRes.body.data.fields.email).toEqual([
+        "Email address cannot be changed",
+      ]);
+      expect(tamperedRes.body.data.fields._form?.join(" ") ?? "").toContain(
+        "role",
+      );
+
+      const sameEmailRes = await request(testApp)
+        .patch("/api/v1/account/profile")
+        .set("Cookie", user.cookie)
+        .send({ fullName: "Updated Name", email: user.email });
+
+      expect(sameEmailRes.status).toBe(400);
+      expect(sameEmailRes.body.data.code).toBe("VALIDATION_ERROR");
+      expect(sameEmailRes.body.data.fields.email).toEqual([
+        "Email address cannot be changed",
+      ]);
 
       const persisted = await prisma.user.findUniqueOrThrow({
         where: { id: user.id },
       });
-      expect(persisted.fullName).toBe("Updated Name");
-      expect(persisted.phone).toBe("+201009998888");
+      expect(persisted.fullName).toBe("Initial Name");
+      expect(persisted.phone).toBe("+201001234567");
       expect(persisted.email).toBe(user.email);
       expect(persisted.emailVerifiedAt).toBeNull();
       expect(persisted.tokenVersion).toBe(2);
@@ -689,12 +733,25 @@ describe("BE-005 Personal Account, Bookings & Individual Receipts", () => {
         .send({ email: "ignored@evil.example", role: "admin" });
       expect(disallowedOnlyRes.status).toBe(400);
       expect(disallowedOnlyRes.body.data.code).toBe("VALIDATION_ERROR");
-      expect(disallowedOnlyRes.body.data.message).toBe(
-        "At least one editable profile field (fullName or phone) is required",
-      );
-      expect(disallowedOnlyRes.body.data.fields._form).toEqual([
-        "At least one editable profile field (fullName or phone) is required",
+      expect(disallowedOnlyRes.body.data.fields.email).toEqual([
+        "Email address cannot be changed",
       ]);
+      expect(
+        disallowedOnlyRes.body.data.fields._form?.join(" ") ?? "",
+      ).toContain("role");
+
+      const badNameRes = await request(testApp)
+        .patch("/api/v1/account/profile")
+        .set("Cookie", user.cookie)
+        .send({
+          fullName: "Nadia <script>alert(1)</script>",
+          phone: "+201001234567",
+        });
+      expect(badNameRes.status).toBe(400);
+      expect(badNameRes.body.data.code).toBe("VALIDATION_ERROR");
+      expect(badNameRes.body.data.fields.fullName).toContain(
+        "Full name can contain only letters, spaces, hyphens, and apostrophes",
+      );
 
       const badValuesRes = await request(testApp)
         .patch("/api/v1/account/profile")

@@ -1,11 +1,9 @@
 import { z } from "zod";
-import { normalizedEmailSchema } from "./auth.validator.js";
+import { fullNameSchema, normalizedEmailSchema } from "./auth.validator.js";
 
 export const INQUIRY_TOPICS = ["general", "corporate"] as const;
 export const INQUIRY_LOCALES = ["ar", "en", "fr"] as const;
 
-export const MIN_INQUIRY_NAME_LENGTH = 3;
-export const MAX_INQUIRY_NAME_LENGTH = 80;
 export const MIN_INQUIRY_MESSAGE_LENGTH = 10;
 export const MAX_INQUIRY_MESSAGE_LENGTH = 2000;
 export const MAX_INQUIRY_PHONE_RAW_LENGTH = 32;
@@ -13,8 +11,6 @@ export const MAX_INQUIRY_PHONE_RAW_LENGTH = 32;
 const ALLOWED_PHONE_RAW_CHARS = /^(?:\+|00)?[\d\s().-]+$/;
 const CANONICAL_E164_REGEX = /^\+[1-9]\d{7,14}$/;
 const COUNTRY_CODE_REGEX = /^\+[1-9]\d{0,3}$/;
-// eslint-disable-next-line no-control-regex
-const UNSUPPORTED_NAME_CONTROL_CHARS = /[\u0000-\u001F\u007F]/;
 const UNSUPPORTED_MESSAGE_CONTROL_CHARS =
   // eslint-disable-next-line no-control-regex
   /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/;
@@ -63,21 +59,7 @@ export const inquiryCountryCodeSchema = z
 export const createInquiryBodySchema = z
   .object({
     topic: z.enum(INQUIRY_TOPICS).default("general"),
-    fullName: z
-      .string()
-      .trim()
-      .refine(
-        (value) => !UNSUPPORTED_NAME_CONTROL_CHARS.test(value),
-        "Full name cannot contain line breaks or control characters",
-      )
-      .refine(
-        (value) => value.length >= MIN_INQUIRY_NAME_LENGTH,
-        `Full name must be at least ${MIN_INQUIRY_NAME_LENGTH} characters`,
-      )
-      .refine(
-        (value) => value.length <= MAX_INQUIRY_NAME_LENGTH,
-        `Full name must be at most ${MAX_INQUIRY_NAME_LENGTH} characters`,
-      ),
+    fullName: fullNameSchema,
     email: normalizedEmailSchema,
     phone: e164PhoneSchema,
     countryCode: inquiryCountryCodeSchema.optional(),

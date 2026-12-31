@@ -414,11 +414,24 @@ export async function resolveAndValidateVehicleSelection(
     vehicleClass.maxPassengers < input.passengers ||
     vehicleClass.maxLuggage < input.luggage
   ) {
+    const fields: Record<string, string[]> = {};
+    if (vehicleClass.maxPassengers < input.passengers) {
+      fields.passengers = [
+        `Selected vehicle class allows at most ${vehicleClass.maxPassengers} passengers`,
+      ];
+    }
+    if (vehicleClass.maxLuggage < input.luggage) {
+      fields.luggage = [
+        `Selected vehicle class allows at most ${vehicleClass.maxLuggage} bags`,
+      ];
+    }
+
     throw new AppError({
       statusCode: 422,
       code: "CAPACITY_EXCEEDED",
       message:
         "Selected vehicle class cannot accommodate the requested passengers or luggage",
+      fields,
     });
   }
 
