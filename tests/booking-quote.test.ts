@@ -1071,6 +1071,21 @@ describe("BE-003 Fleet Catalog, Availability & Quote Engine", () => {
       ]);
       expect(overCapacity.body.data.fields.luggage).toBeUndefined();
 
+      const luggageOverCapacity = await request(testApp)
+        .post("/api/v1/booking/revalidate")
+        .send({
+          ...basePayload,
+          passengers: 2,
+          luggage: 3,
+          vehicleClassId: "executive-sedan",
+        });
+      expect(luggageOverCapacity.status).toBe(422);
+      expect(luggageOverCapacity.body.data.code).toBe("CAPACITY_EXCEEDED");
+      expect(luggageOverCapacity.body.data.fields.luggage).toEqual([
+        "Selected vehicle class allows at most 2 bags",
+      ]);
+      expect(luggageOverCapacity.body.data.fields.passengers).toBeUndefined();
+
       // Active conflicting hold blocks the specific model
       await createTestHold({
         vehicleClassId: classIdBySlug.get("executive-sedan")!,

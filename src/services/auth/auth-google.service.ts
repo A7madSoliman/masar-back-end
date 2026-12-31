@@ -5,6 +5,7 @@ import {
   isProtectedDemoEmail,
 } from "../../utils/demo-account.js";
 import { signAuthToken } from "../../utils/jwt.js";
+import { sanitizeThirdPartyPersonName } from "../../utils/person-name.js";
 import {
   activatePendingInvitations,
   getSafeUserWithMemberships,
@@ -95,10 +96,10 @@ export const defaultGoogleIdTokenVerifier: GoogleIdTokenVerifier = async (
       : typeof data.exp === "number"
         ? data.exp
         : 0;
-  const name =
-    typeof data.name === "string" && data.name.trim().length >= 2
-      ? data.name.trim().slice(0, 120)
-      : (email.split("@")[0] ?? "MASAR User").slice(0, 120);
+  const name = sanitizeThirdPartyPersonName(
+    typeof data.name === "string" ? data.name : "",
+    email,
+  );
 
   if (
     !VALID_GOOGLE_ISSUERS.has(iss) ||
@@ -161,10 +162,10 @@ export function createGoogleAuthAction(options: GoogleAuthActionOptions) {
       );
     }
 
-    const normalizedFullName =
-      identity.fullName.trim().length >= 2
-        ? identity.fullName.trim().slice(0, 120)
-        : (normalizedEmail.split("@")[0] ?? "MASAR User").slice(0, 120);
+    const normalizedFullName = sanitizeThirdPartyPersonName(
+      identity.fullName,
+      normalizedEmail,
+    );
 
     const runGoogleAuthTransaction = () =>
       prisma.$transaction(async (tx) => {

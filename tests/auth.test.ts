@@ -12,6 +12,7 @@ import {
   verifyOtpCodeHash,
 } from "../src/utils/crypto.js";
 import { signAuthToken } from "../src/utils/jwt.js";
+import { isValidPersonName } from "../src/utils/person-name.js";
 
 const TEST_DOMAIN = "@auth-test.example";
 const TEST_ORG_NAME = "BE-002 Auth Test Org";
@@ -633,6 +634,176 @@ describe("BE-002 Single Identity Authentication & Session Security", () => {
     expect(configuredRes.body.data.user.googleSub).toBeUndefined();
     expect(configuredRes.body.data.user.passwordHash).toBeUndefined();
     expect(findAuthCookieHeader(configuredRes)).toMatch(/HttpOnly/i);
+  });
+
+  it("Google auth preserves valid accented and hyphenated display names in NFC form", async () => {
+    const googleApp = createApp({
+      nodeEnv: "test",
+      frontendOrigin: "http://localhost:3000",
+      enableRateLimit: false,
+      auth: {
+        googleClientId: "test-google-client-id.apps.googleusercontent.com",
+        verifyGoogleIdToken: async () => ({
+          sub: "google-sub-accented-name",
+          email: "elodie.google@auth-test.example",
+          fullName: "E\u0301lodie Lefèvre-Martin",
+          emailVerified: true,
+        }),
+      },
+    });
+
+    const res = await request(googleApp)
+      .post("/api/v1/auth/google")
+      .send({ idToken: "valid-google-id-token" });
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.user.fullName).toBe("Élodie Lefèvre-Martin");
+    const dbUser = await prisma.user.findUniqueOrThrow({
+      where: { email: "elodie.google@auth-test.example" },
+      select: { fullName: true },
+    });
+    expect(dbUser.fullName).toBe("Élodie Lefèvre-Martin");
+    expect(isValidPersonName(dbUser.fullName)).toBe(true);
+  });
+
+  it("Google auth sanitizes digits, markup, and emoji from display names", async () => {
+    const googleApp = createApp({
+      nodeEnv: "test",
+      frontendOrigin: "http://localhost:3000",
+      enableRateLimit: false,
+      auth: {
+        googleClientId: "test-google-client-id.apps.googleusercontent.com",
+        verifyGoogleIdToken: async () => ({
+          sub: "google-sub-sanitized-name",
+          email: "nadia.google@auth-test.example",
+          fullName: "Nadia 123 <script> 😀 _ Hassan",
+          emailVerified: true,
+        }),
+      },
+    });
+
+    const res = await request(googleApp)
+      .post("/api/v1/auth/google")
+      .send({ idToken: "valid-google-id-token" });
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.user.fullName).toBe("Nadia script Hassan");
+    const dbUser = await prisma.user.findUniqueOrThrow({
+      where: { email: "nadia.google@auth-test.example" },
+      select: { fullName: true },
+    });
+    expect(dbUser.fullName).toBe("Nadia script Hassan");
+    expect(isValidPersonName(dbUser.fullName)).toBe(true);
+  });
+
+  it("Google auth derives unusable display names from email local-part or falls back to MASAR User", async () => {
+    const googleApp = createApp({
+      nodeEnv: "test",
+      frontendOrigin: "http://localhost:3000",
+      enableRateLimit: false,
+      auth: {
+        googleClientId: "test-google-client-id.apps.googleusercontent.com",
+        verifyGoogleIdToken: async (idToken) => {
+          if (idToken === "derive-name-token") {
+            return {
+              sub: "google-sub-derived-name",
+              email: "ahmed.hassan@auth-test.example",
+              fullName: "!!!",
+              emailVerified: true,
+            };
+          }
+          return {
+            sub: "google-sub-fallback-name",
+            email: "a1@auth-test.example",
+            fullName: "😀😀",
+            emailVerified: true,
+          };
+        },
+      },
+    });
+
+    const derivedRes = await request(googleApp)
+      .post("/api/v1/auth/google")
+      .send({ idToken: "derive-name-token" });
+    expect(derivedRes.status).toBe(200);
+    expect(derivedRes.body.data.user.fullName).toBe("ahmedhassan");
+
+    const fallbackRes = await request(googleApp)
+      .post("/api/v1/auth/google")
+      .send({ idToken: "fallback-name-token" });
+    expect(fallbackRes.status).toBe(200);
+    expect(fallbackRes.body.data.user.fullName).toBe("MASAR User");
+
+    const persisted = await prisma.user.findMany({
+      where: {
+        email: {
+          in: ["ahmed.hassan@auth-test.example", "a1@auth-test.example"],
+        },
+      },
+      select: { email: true, fullName: true },
+    });
+    for (const user of persisted) {
+      expect(isValidPersonName(user.fullName)).toBe(true);
+    }
+    expect(persisted).toEqual(
+      expect.arrayContaining([
+        { email: "ahmed.hassan@auth-test.example", fullName: "ahmedhassan" },
+        { email: "a1@auth-test.example", fullName: "MASAR User" },
+      ]),
+    );
+  });
+
+  it("Google auth does not rename an existing google_sub-linked account on subsequent sign-in", async () => {
+    const displayNameByToken = new Map([
+      ["first-google-token", "Original Google Name"],
+      ["second-google-token", "Changed Google Name"],
+    ]);
+    const googleApp = createApp({
+      nodeEnv: "test",
+      frontendOrigin: "http://localhost:3000",
+      enableRateLimit: false,
+      auth: {
+        googleClientId: "test-google-client-id.apps.googleusercontent.com",
+        verifyGoogleIdToken: async (idToken) => {
+          const fullName = displayNameByToken.get(idToken);
+          if (!fullName) {
+            throw new Error(`Unexpected token: ${idToken}`);
+          }
+          return {
+            sub: "google-sub-stable-name",
+            email: "stable.google@auth-test.example",
+            fullName,
+            emailVerified: true,
+          };
+        },
+      },
+    });
+
+    const firstRes = await request(googleApp)
+      .post("/api/v1/auth/google")
+      .send({ idToken: "first-google-token" });
+    expect(firstRes.status).toBe(200);
+    expect(firstRes.body.data.user.fullName).toBe("Original Google Name");
+
+    const secondRes = await request(googleApp)
+      .post("/api/v1/auth/google")
+      .send({ idToken: "second-google-token" });
+    expect(secondRes.status).toBe(200);
+    expect(secondRes.body.data.user).toMatchObject({
+      email: "stable.google@auth-test.example",
+      fullName: "Original Google Name",
+      emailVerified: true,
+    });
+
+    const dbUser = await prisma.user.findUniqueOrThrow({
+      where: { email: "stable.google@auth-test.example" },
+      select: { fullName: true, googleSub: true },
+    });
+    expect(dbUser).toEqual({
+      fullName: "Original Google Name",
+      googleSub: "google-sub-stable-name",
+    });
+    expect(isValidPersonName(dbUser.fullName)).toBe(true);
   });
 
   it("enforces stricter JSend 429 rate limiting on auth mutations", async () => {

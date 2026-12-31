@@ -6,6 +6,12 @@ import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { PrismaClient } from "../src/generated/prisma/client.js";
 import type { Prisma } from "../src/generated/prisma/client.js";
+import {
+  isValidPersonName,
+  normalizePersonName,
+  PERSON_NAME_MAX_LENGTH,
+  PERSON_NAME_MIN_LENGTH,
+} from "../src/utils/person-name.js";
 import { incrementReferenceCounter } from "../src/utils/reference-counter.js";
 import {
   formatReceiptReference,
@@ -131,6 +137,26 @@ function normalizeEmail(raw: string, envVarName: string): string {
   return normalized;
 }
 
+function validateOwnerFullName(
+  raw: string | null | undefined,
+): string | undefined {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  const normalized = normalizePersonName(trimmed);
+  if (
+    normalized.length < PERSON_NAME_MIN_LENGTH ||
+    normalized.length > PERSON_NAME_MAX_LENGTH ||
+    !isValidPersonName(normalized)
+  ) {
+    throw new Error(
+      `OWNER_ADMIN_FULL_NAME must be ${PERSON_NAME_MIN_LENGTH}-${PERSON_NAME_MAX_LENGTH} characters and contain only Arabic/Latin letters, spaces, hyphens, or apostrophes`,
+    );
+  }
+  return normalized;
+}
+
 function isPooledConnectionUrl(databaseUrl: string): boolean {
   try {
     const parsed = new URL(databaseUrl);
@@ -228,12 +254,7 @@ export function resolveShowcaseSeedConfig(
       );
     }
 
-    const rawFullName = envObj.OWNER_ADMIN_FULL_NAME?.trim();
-    const fullName =
-      rawFullName && rawFullName.length > 0 ? rawFullName : undefined;
-    if (fullName && (fullName.length < 3 || fullName.length > 80)) {
-      throw new Error("OWNER_ADMIN_FULL_NAME must be between 3 and 80 chars");
-    }
+    const fullName = validateOwnerFullName(envObj.OWNER_ADMIN_FULL_NAME);
 
     const rawOrgName = envObj.OWNER_ORG_NAME?.trim();
     const orgName =
@@ -1245,6 +1266,10 @@ export async function seedShowcase(
 ): Promise<ShowcaseSeedSummary> {
   if (config.mode === "reset-public") {
     return resetPublicShowcase(prisma, config, options);
+  }
+
+  if (config.owner) {
+    validateOwnerFullName(config.owner.fullName);
   }
 
   const now = options.now ?? new Date();

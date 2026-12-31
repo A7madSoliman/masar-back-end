@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { updateProfileBodySchema } from "../src/validators/account.validator.js";
 import {
+  isValidPersonName,
+  sanitizeThirdPartyPersonName,
+} from "../src/utils/person-name.js";
+import {
   fullNameSchema,
   phoneSchema,
   signupBodySchema,
@@ -210,9 +214,14 @@ describe("Frontend validator parity (PR #44)", () => {
     const validNames = [
       "Ali Hassan",
       "علي حسن",
+      "محمد عبد الرحمن",
+      "عَلِي حَسَن",
       "Élodie Lefèvre",
+      "Tarek El-Masry",
+      "Salma El-Sayed",
       "Jean-Marc Dubois",
       "O’Connor",
+      "D'Artagnan",
       "Nour El-Din",
     ];
     const invalidNames = [
@@ -222,10 +231,21 @@ describe("Frontend validator parity (PR #44)", () => {
       "Ali😀",
       "Ali\tHassan",
       "Ali\nHassan",
+      "Ali\u00A0Hassan",
+      "Ali  Hassan",
+      "Иван Петров",
+      "王小明",
+      "Γιώργος Νικολάου",
       "'Ali",
       "Ali'",
+      "-Ali",
+      "Ali-",
+      "’Ali",
+      "Ali’",
       "Ali--Hassan",
+      "Ali''Hassan",
       "Ali- Hassan",
+      "Ali - Hassan",
     ];
 
     for (const fullName of validNames) {
@@ -301,6 +321,124 @@ describe("Frontend validator parity (PR #44)", () => {
         fullName: "Jean-Marc Dubois",
       }).success,
     ).toBe(true);
+  });
+
+  it("restricts person names to standard Arabic/Latin BMP letters and Arabic/Latin combining marks", () => {
+    const rejectedNames = [
+      "Ａli Hassan", // Fullwidth Latin
+      "𞸀𞸁𞸂", // Arabic Mathematical Alphabetic Symbols
+      "ﭐﭑﭒ", // Arabic Presentation Forms
+      "Aʰi", // Modifier letter
+      "ªbc", // Feminine ordinal indicator
+      "AliºHassan", // Masculine ordinal indicator
+      "Ali×Hassan", // Multiplication sign lookalike
+      "Ali÷Hassan", // Division sign lookalike
+      "aिल", // Devanagari combining mark U+093F
+      "Aliְְְ", // Hebrew combining mark U+05B0
+      "٠١٢٣", // Arabic-Indic digits
+      "Ali٠١",
+      "۰۱۲", // Extended Arabic-Indic digits
+      "أحـمد", // Tatweel
+      "Ali،Hassan", // Arabic comma
+      "Ali؛Hassan", // Arabic semicolon
+      "Ali؟Hassan", // Arabic question mark
+      "\u0301Ali", // Leading combining acute accent
+      "\u064Eلي", // Leading Arabic fatha
+    ];
+
+    for (const fullName of rejectedNames) {
+      expect(fullNameSchema.safeParse(fullName).success, fullName).toBe(false);
+      expect(isValidPersonName(fullName), fullName).toBe(false);
+    }
+
+    const validNames = [
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+      "abcdefghijklmnopqrstuvwxyz",
+      "ÉÈÊËÀÂÄÇÎÏÔÖÙÛÜŸŒÆ",
+      "éèêëàâäçîïôöùûüÿœæ",
+      "ءآأؤإئةابتثجحخدذرزسشصضطظعغفقكلمنهوىي",
+      "أَحْمَد",
+      "Tarek El-Masry",
+      "Salma El-Sayed",
+      "Nour El-Din",
+      "Jean-Marc Dubois",
+      "Élodie Lefèvre",
+      "O’Connor",
+      "D'Artagnan",
+    ];
+
+    for (const fullName of validNames) {
+      expect(fullNameSchema.safeParse(fullName).success, fullName).toBe(true);
+    }
+
+    const decomposedFrench = fullNameSchema.safeParse("e\u0301lodie Lefèvre");
+    expect(decomposedFrench.success).toBe(true);
+    expect(decompressedNameData(decomposedFrench)).toBe("élodie Lefèvre");
+  });
+
+  it("sanitizes astral/ZWJ emoji safely at the 80-unit boundary without lone surrogates", () => {
+    const astralEmoji = "😀";
+    const zwjFamily = "👨\u200D👩\u200D👧\u200D👦";
+    const boundaryInputs = [
+      `${"A".repeat(79)}${astralEmoji}`,
+      `${"A".repeat(78)}${astralEmoji}\u200D${"B".repeat(10)}`,
+      `${"A".repeat(78)}${astralEmoji}BC`,
+      `${"A".repeat(78)}${zwjFamily}B`,
+      `${zwjFamily}Ali Hassan${astralEmoji.repeat(20)}`,
+    ];
+
+    for (const input of boundaryInputs) {
+      const sanitized = sanitizeThirdPartyPersonName(
+        input,
+        "fallback@example.com",
+      );
+      expect(sanitized.length, input).toBeGreaterThanOrEqual(3);
+      expect(sanitized.length, input).toBeLessThanOrEqual(80);
+      expect(sanitized, input).not.toMatch(/[\uD800-\uDFFF]/u);
+      expect(sanitized, input).not.toContain("\u200D");
+      expect(isValidPersonName(sanitized), input).toBe(true);
+    }
+
+    expect(
+      sanitizeThirdPartyPersonName(`${"A".repeat(79)}${astralEmoji}`),
+    ).toBe("A".repeat(79));
+    expect(
+      sanitizeThirdPartyPersonName(
+        `${"A".repeat(78)}${astralEmoji}\u200D${"B".repeat(10)}`,
+      ),
+    ).toBe(`${"A".repeat(78)}BB`);
+    expect(
+      sanitizeThirdPartyPersonName(`${"A".repeat(78)}${astralEmoji}BC`),
+    ).toBe(`${"A".repeat(78)}BC`);
+    expect(
+      sanitizeThirdPartyPersonName(
+        `${zwjFamily}Ali Hassan${astralEmoji.repeat(20)}`,
+      ),
+    ).toBe("Ali Hassan");
+  });
+
+  it("sanitizes third-party person names deterministically", () => {
+    expect(sanitizeThirdPartyPersonName("  E\u0301lodie   Lefèvre  ")).toBe(
+      "Élodie Lefèvre",
+    );
+    expect(sanitizeThirdPartyPersonName("Ali123 Hassan 😀")).toBe("Ali Hassan");
+    expect(sanitizeThirdPartyPersonName("-Ali--Hassan-")).toBe("Ali-Hassan");
+    expect(sanitizeThirdPartyPersonName("O’Connor")).toBe("O’Connor");
+
+    const truncated = sanitizeThirdPartyPersonName(`${"A".repeat(79)}-Hassan`);
+    expect(truncated).toHaveLength(79);
+    expect(truncated).toBe("A".repeat(79));
+    expect(isValidPersonName(truncated)).toBe(true);
+
+    expect(
+      sanitizeThirdPartyPersonName("!!!", "ahmed.hassan@example.com"),
+    ).toBe("ahmedhassan");
+    expect(sanitizeThirdPartyPersonName("", "a1@example.com")).toBe(
+      "MASAR User",
+    );
+    expect(sanitizeThirdPartyPersonName("Иван", "12@example.com")).toBe(
+      "MASAR User",
+    );
   });
 
   it("rejects immutable profile email and other unknown profile fields", () => {
