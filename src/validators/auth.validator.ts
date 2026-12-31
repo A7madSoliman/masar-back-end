@@ -3,6 +3,8 @@ import {
   isValidPersonName,
   normalizePersonName,
   PERSON_NAME_CHARACTER_MESSAGE,
+  PERSON_NAME_MAX_LENGTH,
+  PERSON_NAME_MIN_LENGTH,
 } from "../utils/person-name.js";
 
 export const normalizedEmailSchema = z
@@ -20,8 +22,8 @@ const normalizedPersonNameSchema = z
 export const fullNameSchema = normalizedPersonNameSchema.pipe(
   z
     .string()
-    .min(3, "Full name must be at least 3 characters")
-    .max(80, "Full name must be at most 80 characters")
+    .min(PERSON_NAME_MIN_LENGTH, "Full name must be at least 3 characters")
+    .max(PERSON_NAME_MAX_LENGTH, "Full name must be at most 80 characters")
     .refine(isValidPersonName, PERSON_NAME_CHARACTER_MESSAGE),
 );
 
