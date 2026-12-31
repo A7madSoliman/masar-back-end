@@ -719,6 +719,27 @@
           "response": []
         },
         {
+          "name": "Cancel Personal Booking",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/account/bookings/{{personalBookingReference}}/cancel",
+              "host": ["{{baseUrl}}"],
+              "path": [
+                "api",
+                "v1",
+                "account",
+                "bookings",
+                "{{personalBookingReference}}",
+                "cancel"
+              ]
+            },
+            "description": "Cancels a future booked personal trip for the signed-in user. Returns the updated PersonalBookingDetailDto with `status: \"cancelled\"` while `paymentStatus` remains `\"paid\"`. Error codes: `403 DEMO_ACCOUNT_RESTRICTED`, `404 BOOKING_NOT_FOUND` (missing, other-user, or corporate trip), `409 TRIP_ALREADY_CANCELLED`, `409 TRIP_NOT_CANCELLABLE`, `409 CANCELLATION_WINDOW_CLOSED`. Personal and corporate list endpoints treat symbols-only `search` queries as zero rows while whitespace-only searches remain unfiltered; account list queries are `.strict()` and reject unknown query params with `400 VALIDATION_ERROR`."
+          },
+          "response": []
+        },
+        {
           "name": "List Individual Receipts",
           "event": [
             {

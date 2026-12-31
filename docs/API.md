@@ -4,15 +4,15 @@ All endpoints return unified **JSend** envelopes (`success`, `fail`, `error`) as
 
 ## 1. Public Route Summary
 
-| Prefix              | Purpose                                                              |
-| ------------------- | -------------------------------------------------------------------- |
-| `GET /health`       | Liveness & PostgreSQL readiness check (dedicated rate limiter)       |
-| `/api/v1/auth`      | Single Identity auth, OTP verification, password reset, Google       |
-| `/api/v1/packages`  | Public active fixed mobility packages & class supplements            |
-| `/api/v1/booking`   | Fleet capacity, search, quote revalidation, expiring holds, checkout |
-| `/api/v1/account`   | Authenticated personal overview, bookings, receipts, profile         |
-| `/api/v1/corporate` | Tenant-scoped overview, trips, derived `STM-YYYY-MM`, members        |
-| `/api/v1/inquiries` | Public contact & corporate inquiry submissions (`BE-007`)            |
+| Prefix              | Purpose                                                                               |
+| ------------------- | ------------------------------------------------------------------------------------- |
+| `GET /health`       | Liveness & PostgreSQL readiness check (dedicated rate limiter)                        |
+| `/api/v1/auth`      | Single Identity auth, OTP verification, password reset, Google                        |
+| `/api/v1/packages`  | Public active fixed mobility packages & class supplements                             |
+| `/api/v1/booking`   | Fleet capacity, search, quote revalidation, expiring holds, checkout                  |
+| `/api/v1/account`   | Authenticated personal overview, bookings (including cancellation), receipts, profile |
+| `/api/v1/corporate` | Tenant-scoped overview, trips, derived `STM-YYYY-MM`, members                         |
+| `/api/v1/inquiries` | Public contact & corporate inquiry submissions (`BE-007`)                             |
 
 ---
 
@@ -210,3 +210,62 @@ Configured via optional comma-separated `PROTECTED_DEMO_EMAILS` (empty by defaul
   - `POST /api/v1/auth/reset-password` — returns the identical `400 INVALID_OR_EXPIRED_CODE` (`"Reset code is invalid or has expired"`) response as a non-existing email or wrong code, before any token consumption or `passwordHash`/`tokenVersion` mutation. Even a pre-existing legacy reset token cannot reset a protected demo password.
   - `POST /api/v1/auth/logout` — clears only the caller's `masar_session` cookie without incrementing `users.token_version`, so one portfolio visitor signing out never kicks out concurrent visitors.
 - **Unrestricted for Demo Visitors:** `POST /api/v1/auth/login`, all `GET` endpoints, simulated booking holds/checkouts/receipts, and managing non-protected synthetic members.
+
+---
+
+## 8. Personal Booking Cancellation & Search Hardening (`BE-013`)
+
+### `POST /api/v1/account/bookings/:reference/cancel`
+
+Cancels a future `booked` personal trip owned by the signed-in user with **zero schema migration**.
+
+- **Authentication:** Required (`requireAuth` via `HttpOnly` session cookie).
+- **Params:** `:reference` accepts an `MSR-YYYYMMDD-NNNN` reference or trip UUID using `accountBookingParamsSchema`; malformed values return `400 VALIDATION_ERROR`.
+- **Scope:** Strictly `userId` + `scope: "personal"`. Other users' trips and corporate trips return `404 BOOKING_NOT_FOUND` without mutation. Corporate trips remain read-only (there is intentionally no corporate cancel endpoint).
+- **Protected demo guard:** Evaluated first; the protected portfolio demo account receives `403 DEMO_ACCOUNT_RESTRICTED` with zero mutation.
+- **Concurrency:** Runs in a Prisma `$transaction` that locks the matching `trips` row with `SELECT ... FOR UPDATE`, so concurrent double-cancels serialize cleanly into one `200` and one `409 TRIP_ALREADY_CANCELLED`.
+- **Transition rules (checked in order):**
+  - `status === "cancelled"` → `409 TRIP_ALREADY_CANCELLED`
+  - `status === "inProgress" || status === "completed"` → `409 TRIP_NOT_CANCELLABLE`
+  - `scheduledAt <= now` → `409 CANCELLATION_WINDOW_CLOSED`
+  - Any `booked` trip with `scheduledAt > now` is cancellable, even close to departure.
+- **Payment separation:** Only `trips.status` changes to `"cancelled"`; `paymentStatus` remains `"paid"` per the prepaid lifecycle separation in [SCHEMA.md](SCHEMA.md). Receipts stay immutable and corporate statements continue to disclose cancelled prepaid trips in gross payments.
+- **Capacity release:** Availability evaluation excludes `cancelled` trips, so cancelling immediately releases the reserved fleet unit/model for overlapping schedules.
+
+**Success `200 OK`:**
+
+```json
+{
+  "status": "success",
+  "data": {
+    "booking": {
+      "id": "b1f0c5b4-0000-4000-8000-000000000000",
+      "reference": "MSR-20280501-0001",
+      "status": "cancelled",
+      "paymentStatus": "paid"
+    }
+  }
+}
+```
+
+_(Illustrative subset; `data.booking` contains the full `PersonalBookingDetailDto`, including `payment` and receipt summary.)_
+
+**Error codes:**
+
+| Status | Code                         | Condition                                                       |
+| ------ | ---------------------------- | --------------------------------------------------------------- |
+| `400`  | `VALIDATION_ERROR`           | Malformed `:reference` param                                    |
+| `403`  | `DEMO_ACCOUNT_RESTRICTED`    | Caller is a protected portfolio demo account                    |
+| `404`  | `BOOKING_NOT_FOUND`          | Missing, other-user, or corporate trip (no existence leak)      |
+| `409`  | `TRIP_ALREADY_CANCELLED`     | Trip is already `cancelled` (including concurrent repeat calls) |
+| `409`  | `TRIP_NOT_CANCELLABLE`       | Trip is `inProgress` or `completed`                             |
+| `409`  | `CANCELLATION_WINDOW_CLOSED` | `scheduledAt` is at or before the current server time           |
+
+### Symbols-Only Search Guard & `.strict()` Query Parity
+
+- A shared `hasSearchableToken` guard (`/\p{L}|\p{N}/u`) is applied to account bookings, account receipts, corporate trips, corporate statements, and corporate members list searches.
+- Empty or whitespace-only `search` values normalize to `undefined` and return the normal unfiltered list.
+- Non-empty searches containing **no Unicode letter or digit** (for example `"-"`, `"---"`, `"!!!"`, `"%"`, `"_"`, `"."`, `"@"`) short-circuit and return `200 OK` with an empty result array and `pagination: { total: 0, totalPages: 0, ... }` instead of matching structural hyphens/dots in references or emails. Auxiliary metadata (`availableMonths`, `latestStatement`, member `summary`) is preserved.
+- Searches containing letters or digits (for example `"<script>"`) continue through parameterized `ILIKE`/filter matching and safely return zero rows.
+- `GET /api/v1/account/bookings` and `GET /api/v1/account/receipts` now use `.strict()` query schemas, matching corporate list endpoints: unknown query parameters (such as `organizationId` or `userId`) return `400 VALIDATION_ERROR`.
+- Leading-zero phone numbers (for example `"01000000000"`) pass `phoneSchema` and are stored/returned verbatim as strings without numeric coercion.
