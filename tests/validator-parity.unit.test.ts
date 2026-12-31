@@ -1,12 +1,18 @@
 import { describe, expect, it } from "vitest";
 import { updateProfileBodySchema } from "../src/validators/account.validator.js";
 import {
+  fullNameSchema,
   phoneSchema,
   signupBodySchema,
   strongPasswordSchema,
 } from "../src/validators/auth.validator.js";
-import { createBookingHoldBodySchema } from "../src/validators/booking.validator.js";
+import {
+  bookingRevalidateBodySchema,
+  bookingSearchBodySchema,
+  createBookingHoldBodySchema,
+} from "../src/validators/booking.validator.js";
 import { inviteCorporateMemberBodySchema } from "../src/validators/corporate.validator.js";
+import { createInquiryBodySchema } from "../src/validators/inquiry.validator.js";
 
 describe("Frontend validator parity (PR #44)", () => {
   it('returns "Password is too long" without exposing bcrypt byte limits', () => {
@@ -198,4 +204,206 @@ describe("Frontend validator parity (PR #44)", () => {
       }).success,
     ).toBe(false);
   });
+
+  it("normalizes and enforces the shared person-name allowlist across write schemas", () => {
+    const validNames = [
+      "Ali Hassan",
+      "علي حسن",
+      "Élodie Lefèvre",
+      "Jean-Marc Dubois",
+      "O’Connor",
+      "Nour El-Din",
+    ];
+    const invalidNames = [
+      "<script>alert(1)</script>",
+      "Ali123",
+      "Ali_Hassan",
+      "Ali😀",
+      "Ali\tHassan",
+      "Ali\nHassan",
+      "'Ali",
+      "Ali'",
+      "Ali--Hassan",
+      "Ali- Hassan",
+    ];
+
+    for (const fullName of validNames) {
+      expect(fullNameSchema.safeParse(fullName).success, fullName).toBe(true);
+    }
+    for (const fullName of invalidNames) {
+      expect(fullNameSchema.safeParse(fullName).success, fullName).toBe(false);
+    }
+
+    const decomposedName = fullNameSchema.safeParse("E\u0301lodie");
+    expect(decomposedName.success).toBe(true);
+    expect(decompressedNameData(decomposedName)).toBe("Élodie");
+
+    const signupBase = {
+      email: "person@example.com",
+      password: "StrongPassword123",
+    };
+    expect(
+      signupBodySchema.safeParse({
+        ...signupBase,
+        fullName: "Nadia <script>alert(1)</script>",
+      }).success,
+    ).toBe(false);
+    expect(
+      updateProfileBodySchema.safeParse({ fullName: "Ali123" }).success,
+    ).toBe(false);
+    expect(
+      inviteCorporateMemberBodySchema.safeParse({
+        email: "emp@company.example",
+        fullName: "Ali123",
+      }).success,
+    ).toBe(false);
+
+    const holdBase = {
+      service: "pointToPoint",
+      timing: "onDemand",
+      pickupLocation: "Cairo Airport",
+      dropoffLocation: "Zamalek",
+      passengers: 2,
+      luggage: 1,
+      vehicleClassId: "executive-sedan",
+      contactEmail: "tarek@example.com",
+      contactPhone: "+201005551234",
+    };
+    expect(
+      createBookingHoldBodySchema.safeParse({
+        ...holdBase,
+        contactName: "Tarek <script>alert(1)</script>",
+      }).success,
+    ).toBe(false);
+    expect(
+      createBookingHoldBodySchema.safeParse({
+        ...holdBase,
+        contactName: "Tarek Ali",
+        passengerName: "Nadia123",
+      }).success,
+    ).toBe(false);
+
+    const inquiryBase = {
+      email: "person@example.com",
+      phone: "+201005551234",
+      message: "Please contact me about this executive itinerary.",
+    };
+    expect(
+      createInquiryBodySchema.safeParse({
+        ...inquiryBase,
+        fullName: "Nadia <script>alert(1)</script>",
+      }).success,
+    ).toBe(false);
+    expect(
+      createInquiryBodySchema.safeParse({
+        ...inquiryBase,
+        fullName: "Jean-Marc Dubois",
+      }).success,
+    ).toBe(true);
+  });
+
+  it("rejects immutable profile email and other unknown profile fields", () => {
+    const emailResult = updateProfileBodySchema.safeParse({
+      email: "changed@example.com",
+    });
+    expect(emailResult.success).toBe(false);
+    expect(safeParseIssueMessages(emailResult, "email")).toContain(
+      "Email address cannot be changed",
+    );
+
+    const sameEmailResult = updateProfileBodySchema.safeParse({
+      email: "current@example.com",
+    });
+    expect(sameEmailResult.success).toBe(false);
+    expect(safeParseIssueMessages(sameEmailResult, "email")).toContain(
+      "Email address cannot be changed",
+    );
+
+    const unknownFieldResult = updateProfileBodySchema.safeParse({
+      role: "admin",
+    });
+    expect(unknownFieldResult.success).toBe(false);
+    if (!unknownFieldResult.success) {
+      expect(
+        unknownFieldResult.error.issues.map((issue) => issue.message).join(" "),
+      ).toContain("role");
+    }
+
+    expect(updateProfileBodySchema.safeParse({ fullName: "Ali" }).success).toBe(
+      true,
+    );
+  });
+
+  it("rejects identical point-to-point pickup and dropoff locations", () => {
+    const baseTrip = {
+      service: "pointToPoint",
+      timing: "onDemand",
+      pickupLocation: "Cairo Airport",
+      dropoffLocation: "  cairo   airport ",
+      passengers: 2,
+      luggage: 1,
+    };
+
+    const searchResult = bookingSearchBodySchema.safeParse(baseTrip);
+    expect(searchResult.success).toBe(false);
+    expect(safeParseIssueMessages(searchResult, "dropoffLocation")).toContain(
+      "Pickup and dropoff locations must be different",
+    );
+
+    const revalidateResult = bookingRevalidateBodySchema.safeParse({
+      ...baseTrip,
+      vehicleClassId: "executive-sedan",
+    });
+    expect(revalidateResult.success).toBe(false);
+    expect(
+      safeParseIssueMessages(revalidateResult, "dropoffLocation"),
+    ).toContain("Pickup and dropoff locations must be different");
+
+    const holdResult = createBookingHoldBodySchema.safeParse({
+      ...baseTrip,
+      vehicleClassId: "executive-sedan",
+      contactName: "Tarek Ali",
+      contactEmail: "tarek@example.com",
+      contactPhone: "+201005551234",
+    });
+    expect(holdResult.success).toBe(false);
+    expect(safeParseIssueMessages(holdResult, "dropoffLocation")).toContain(
+      "Pickup and dropoff locations must be different",
+    );
+
+    const hourlyResult = bookingSearchBodySchema.safeParse({
+      ...baseTrip,
+      service: "hourly",
+      hours: 2,
+    });
+    expect(hourlyResult.success).toBe(true);
+  });
 });
+
+type SafeParseResult<T> =
+  | { success: true; data: T }
+  | {
+      success: false;
+      error: { issues: Array<{ path: PropertyKey[]; message: string }> };
+    };
+
+function decompressedNameData(
+  result: ReturnType<typeof fullNameSchema.safeParse>,
+): string {
+  if (!result.success) {
+    throw new Error("Expected the normalized name parse to succeed");
+  }
+  return result.data;
+}
+
+function safeParseIssueMessages<T>(
+  result: SafeParseResult<T>,
+  field: string,
+): string[] {
+  if (result.success) {
+    return [];
+  }
+  return result.error.issues
+    .filter((issue) => issue.path[0] === field)
+    .map((issue) => issue.message);
+}

@@ -22,6 +22,7 @@ export const PENDING_PAYMENT_PROVIDER = "pending";
 
 export interface BookingActor {
   userId: string | null;
+  email: string | null;
   fullName?: string | null;
   guestHoldToken?: string | null;
 }

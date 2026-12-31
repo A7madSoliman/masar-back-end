@@ -19,6 +19,10 @@ import {
   VEHICLE_CLASS_CATALOG_SELECT,
 } from "./booking/booking-availability.js";
 import {
+  getActiveFleetCapacity,
+  type FleetCapacityDto,
+} from "./booking/booking-fleet-capacity.js";
+import {
   calculateVehicleFare,
   DEFAULT_CURRENCY,
   type FareBreakdown,
@@ -47,6 +51,10 @@ export type {
   VehicleClassCatalogRow,
   VehicleModelRow,
 } from "./booking/booking-availability.js";
+export type {
+  FleetCapacityClassDto,
+  FleetCapacityDto,
+} from "./booking/booking-fleet-capacity.js";
 
 export interface SearchVehicleModelDto {
   id: string;
@@ -322,9 +330,14 @@ export function createBookingQuoteService(
     };
   }
 
+  async function getFleetCapacity(): Promise<FleetCapacityDto> {
+    return getActiveFleetCapacity();
+  }
+
   return {
     searchVehicles,
     revalidateSelection,
+    getFleetCapacity,
   };
 }
 

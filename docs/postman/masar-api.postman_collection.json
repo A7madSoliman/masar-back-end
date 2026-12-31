@@ -384,6 +384,19 @@
           "response": []
         },
         {
+          "name": "Get Fleet Capacity",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/booking/fleet-capacity",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "booking", "fleet-capacity"]
+            },
+            "description": "Returns the active fleet capacity envelope (`maxPassengers`, `maxLuggage`, and active class capacities) for pre-search trip validation."
+          },
+          "response": []
+        },
+        {
           "name": "Search Vehicles & Quote",
           "request": {
             "method": "POST",
@@ -484,7 +497,7 @@
               "host": ["{{baseUrl}}"],
               "path": ["api", "v1", "booking", "holds"]
             },
-            "description": "Creates a 10-minute expiring `booking_hold` with server-computed fare snapshot. Auto-captures `holdId` (and `guestHoldToken` for guest checkout). For corporate bookings, set `scope` to `corporate` and include `organizationId`."
+            "description": "Creates a 10-minute expiring `booking_hold` with server-computed fare snapshot. Auto-captures `holdId` (and `guestHoldToken` for guest checkout). For corporate bookings, set `scope` to `corporate` and include `organizationId`. Authenticated session callers always have the server-side account email persisted as `contactEmail`; the client-supplied value is ignored."
           },
           "response": []
         },

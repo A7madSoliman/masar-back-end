@@ -80,6 +80,10 @@ type BookingTripFieldsInput = {
   packageId?: PackageId | null;
 };
 
+function normalizeComparableLocation(value: string): string {
+  return value.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
+}
+
 function validateBookingTripRules(
   data: BookingTripFieldsInput,
   ctx: z.RefinementCtx,
@@ -105,6 +109,15 @@ function validateBookingTripRules(
         code: "custom",
         path: ["dropoffLocation"],
         message: "Dropoff location is required for pointToPoint bookings",
+      });
+    } else if (
+      normalizeComparableLocation(data.dropoffLocation) ===
+      normalizeComparableLocation(data.pickupLocation)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["dropoffLocation"],
+        message: "Pickup and dropoff locations must be different",
       });
     }
     if (typeof data.hours === "number") {

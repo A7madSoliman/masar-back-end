@@ -54,7 +54,9 @@ export const updateProfileBodySchema = z
   .object({
     fullName: fullNameSchema.optional(),
     phone: phoneSchema.nullable().optional(),
+    email: z.never({ error: "Email address cannot be changed" }).optional(),
   })
+  .strict()
   .refine(
     (data) => data.fullName !== undefined || data.phone !== undefined,
     "At least one editable profile field (fullName or phone) is required",

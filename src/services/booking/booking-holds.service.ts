@@ -56,7 +56,24 @@ export function createBookingHoldsActions(options: BookingHoldsActionsOptions) {
 
     let resolvedOrganizationId: string | null = null;
     const resolvedUserId: string | null = actor.userId ?? null;
-    const normalizedContactEmail = input.contactEmail.trim().toLowerCase();
+
+    const normalizedSessionEmail = actor.email?.trim().toLowerCase() ?? "";
+
+    if (resolvedUserId !== null && normalizedSessionEmail.length === 0) {
+      throw new AppError({
+        statusCode: 401,
+        code: "UNAUTHORIZED",
+        message: "Authentication required",
+      });
+    }
+
+    // Authenticated bookings always use the verified session account email.
+    // A client-supplied contactEmail is accepted by the schema for backward
+    // compatibility but is never trusted as the authoritative booking email.
+    const normalizedContactEmail =
+      resolvedUserId !== null
+        ? normalizedSessionEmail
+        : input.contactEmail.trim().toLowerCase();
 
     if (input.scope === "corporate") {
       if (!actor.userId) {

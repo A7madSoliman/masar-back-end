@@ -4,15 +4,15 @@ All endpoints return unified **JSend** envelopes (`success`, `fail`, `error`) as
 
 ## 1. Public Route Summary
 
-| Prefix              | Purpose                                                        |
-| ------------------- | -------------------------------------------------------------- |
-| `GET /health`       | Liveness & PostgreSQL readiness check (dedicated rate limiter) |
-| `/api/v1/auth`      | Single Identity auth, OTP verification, password reset, Google |
-| `/api/v1/packages`  | Public active fixed mobility packages & class supplements      |
-| `/api/v1/booking`   | Fleet search, quote revalidation, expiring holds, checkout     |
-| `/api/v1/account`   | Authenticated personal overview, bookings, receipts, profile   |
-| `/api/v1/corporate` | Tenant-scoped overview, trips, derived `STM-YYYY-MM`, members  |
-| `/api/v1/inquiries` | Public contact & corporate inquiry submissions (`BE-007`)      |
+| Prefix              | Purpose                                                              |
+| ------------------- | -------------------------------------------------------------------- |
+| `GET /health`       | Liveness & PostgreSQL readiness check (dedicated rate limiter)       |
+| `/api/v1/auth`      | Single Identity auth, OTP verification, password reset, Google       |
+| `/api/v1/packages`  | Public active fixed mobility packages & class supplements            |
+| `/api/v1/booking`   | Fleet capacity, search, quote revalidation, expiring holds, checkout |
+| `/api/v1/account`   | Authenticated personal overview, bookings, receipts, profile         |
+| `/api/v1/corporate` | Tenant-scoped overview, trips, derived `STM-YYYY-MM`, members        |
+| `/api/v1/inquiries` | Public contact & corporate inquiry submissions (`BE-007`)            |
 
 ---
 
@@ -144,7 +144,54 @@ Public read-only catalog endpoint returning active database-driven fixed mobilit
 
 ---
 
-## 6. Protected Portfolio Demo Guard (`BE-009`)
+## 6. Booking Validation & Fleet Capacity (`BE-010`)
+
+### `GET /api/v1/booking/fleet-capacity`
+
+Public read-only endpoint returning the active fleet capacity envelope. It powers pre-search trip validation; live time-slot availability remains the concern of `POST /api/v1/booking/search`.
+
+- **Authentication:** None (public, covered by the baseline rate limiter).
+- **Cache Header:** `Cache-Control: public, max-age=0, s-maxage=30, stale-while-revalidate=60`.
+- **Empty Catalog Behavior:** Returns `200 OK` with `maxPassengers: 0`, `maxLuggage: 0`, and `classes: []`.
+
+```json
+{
+  "status": "success",
+  "data": {
+    "maxPassengers": 6,
+    "maxLuggage": 5,
+    "classes": [
+      {
+        "slug": "executive-sedan",
+        "maxPassengers": 3,
+        "maxLuggage": 2
+      },
+      {
+        "slug": "luxury-sedan",
+        "maxPassengers": 3,
+        "maxLuggage": 3
+      },
+      {
+        "slug": "executive-suv",
+        "maxPassengers": 6,
+        "maxLuggage": 5
+      }
+    ]
+  }
+}
+```
+
+### Write-Validation Hardening
+
+- **Person names** (`auth signup`, account profile, booking contact/passenger names, corporate invite names, and inquiry names) are trimmed, normalized to Unicode NFC, bounded to 3–80 characters, and must contain only Unicode letters, combining marks, internal spaces, and a single internal hyphen or apostrophe between letters. Digits, markup/code fragments, emoji, control characters, and other symbols return `400 VALIDATION_ERROR`.
+- **Profile email is immutable.** `PATCH /api/v1/account/profile` rejects any payload containing `email` (including the current email) with `400 VALIDATION_ERROR` and `fields.email = ["Email address cannot be changed"]`; other unknown fields are rejected by the strict body schema. Valid editable payloads continue to accept only `fullName` and/or `phone`.
+- **Authenticated booking holds** authoritatively persist the session account's normalized `users.email` as `contactEmail`, ignoring any client-supplied value. Guest holds keep using the validated guest `contactEmail` and `guestHoldToken`.
+- **Identical point-to-point locations** are rejected with `400 VALIDATION_ERROR` and `fields.dropoffLocation = ["Pickup and dropoff locations must be different"]`. Comparison uses NFKC, trim, collapsed whitespace, and lowercase; the optional hourly `dropoffLocation` is not subject to this check.
+- **Selected-class capacity failures** return the existing `422 CAPACITY_EXCEEDED` plus `fields.passengers` and/or `fields.luggage` containing the selected vehicle class's actual maxima. Search itself keeps its existing `200` / `emptyReason: "capacity"` contract.
+
+---
+
+## 7. Protected Portfolio Demo Guard (`BE-009`)
 
 Configured via optional comma-separated `PROTECTED_DEMO_EMAILS` (empty by default; normalized lowercase). When a request targets or acts as a listed email, the API applies minimal anti-abuse safeguards while leaving non-listed accounts completely unaffected:
 

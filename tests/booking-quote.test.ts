@@ -137,10 +137,10 @@ async function createTestHold(overrides: {
       pricingKind: "customQuote",
       quotedFareCents: 12000,
       currency: "USD",
-      contactName: "BE-003 Test Contact",
+      contactName: "BE Test Contact",
       contactEmail: `hold${TEST_EMAIL_DOMAIN}`,
       contactPhone: "+201000000001",
-      passengerName: "BE-003 Test Passenger",
+      passengerName: "BE Test Passenger",
       isAirportPickup: false,
       status: overrides.status ?? "active",
       expiresAt: overrides.expiresAt,
@@ -205,10 +205,10 @@ async function createTestTrip(overrides: {
       pricingKind: "customQuote",
       fareCents: 15000,
       currency: "USD",
-      contactName: "BE-003 Test Contact",
+      contactName: "BE Test Contact",
       contactEmail: `trip${TEST_EMAIL_DOMAIN}`,
       contactPhone: "+201000000002",
-      passengerName: "BE-003 Test Passenger",
+      passengerName: "BE Test Passenger",
       isAirportPickup: false,
     },
   });
@@ -229,6 +229,76 @@ afterAll(async () => {
 });
 
 describe("BE-003 Fleet Catalog, Availability & Quote Engine", () => {
+  describe("GET /api/v1/booking/fleet-capacity", () => {
+    it("returns the active fleet capacity envelope and excludes inactive classes", async () => {
+      const activeClass = await prisma.vehicleClass.create({
+        data: {
+          slug: `${TEST_SLUG_PREFIX}capacity-active`,
+          nameEn: "Active Capacity Class",
+          nameAr: "فئة سعة نشطة",
+          nameFr: "Classe de capacité active",
+          maxPassengers: 9,
+          maxLuggage: 8,
+          baseFareCents: 20000,
+          hourlyRateCents: 9000,
+          isActive: true,
+          sortOrder: 98,
+        },
+        select: { id: true },
+      });
+      const inactiveClass = await prisma.vehicleClass.create({
+        data: {
+          slug: `${TEST_SLUG_PREFIX}capacity-inactive`,
+          nameEn: "Inactive Capacity Class",
+          nameAr: "فئة سعة غير نشطة",
+          nameFr: "Classe de capacité inactive",
+          maxPassengers: 100,
+          maxLuggage: 100,
+          baseFareCents: 30000,
+          hourlyRateCents: 12000,
+          isActive: false,
+          sortOrder: 99,
+        },
+        select: { id: true },
+      });
+
+      try {
+        const res = await request(testApp).get(
+          "/api/v1/booking/fleet-capacity",
+        );
+
+        expect(res.status).toBe(200);
+        expect(res.body.status).toBe("success");
+        expect(res.headers["cache-control"]).toBe(
+          "public, max-age=0, s-maxage=30, stale-while-revalidate=60",
+        );
+        expect(res.body.data).toMatchObject({
+          maxPassengers: 9,
+          maxLuggage: 8,
+        });
+
+        const capacityClass = res.body.data.classes.find(
+          (item: { slug: string }) =>
+            item.slug === `${TEST_SLUG_PREFIX}capacity-active`,
+        );
+        expect(capacityClass).toMatchObject({
+          maxPassengers: 9,
+          maxLuggage: 8,
+        });
+        expect(
+          res.body.data.classes.some(
+            (item: { slug: string }) =>
+              item.slug === `${TEST_SLUG_PREFIX}capacity-inactive`,
+          ),
+        ).toBe(false);
+      } finally {
+        await prisma.vehicleClass.deleteMany({
+          where: { id: { in: [activeClass.id, inactiveClass.id] } },
+        });
+      }
+    });
+  });
+
   describe("POST /api/v1/booking/search", () => {
     it("returns active classes and models with deterministic server-calculated fares for pointToPoint + scheduled", async () => {
       const routeFactor = computeRouteFactorCents("Cairo Airport", "Zamalek");
@@ -291,6 +361,25 @@ describe("BE-003 Fleet Catalog, Availability & Quote Engine", () => {
         fareCents: 8500 + routeFactor + 1500,
         available: true,
       });
+    });
+
+    it("rejects identical point-to-point pickup and dropoff locations with a field error", async () => {
+      const res = await request(testApp).post("/api/v1/booking/search").send({
+        service: "pointToPoint",
+        timing: "scheduled",
+        pickupLocation: "Cairo Airport",
+        dropoffLocation: "  cairo   airport ",
+        scheduledAt: SCHEDULED_AT,
+        passengers: 2,
+        luggage: 1,
+      });
+
+      expect(res.status).toBe(400);
+      expect(res.body.status).toBe("fail");
+      expect(res.body.data.code).toBe("VALIDATION_ERROR");
+      expect(res.body.data.fields.dropoffLocation).toContain(
+        "Pickup and dropoff locations must be different",
+      );
     });
 
     it("enforces class-only mode for pointToPoint + onDemand and defaults scheduledAt to server UTC now", async () => {
@@ -977,6 +1066,10 @@ describe("BE-003 Fleet Catalog, Availability & Quote Engine", () => {
         });
       expect(overCapacity.status).toBe(422);
       expect(overCapacity.body.data.code).toBe("CAPACITY_EXCEEDED");
+      expect(overCapacity.body.data.fields.passengers).toEqual([
+        "Selected vehicle class allows at most 3 passengers",
+      ]);
+      expect(overCapacity.body.data.fields.luggage).toBeUndefined();
 
       // Active conflicting hold blocks the specific model
       await createTestHold({

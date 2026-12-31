@@ -34,9 +34,10 @@ describe("BE-004 Atomic Prepaid Checkout, Auth, Idempotency & Concurrency", () =
       const holdRes = await request(testApp)
         .post("/api/v1/booking/holds")
         .set("Cookie", personalUserA.cookie)
-        .send(buildHoldPayload());
+        .send(buildHoldPayload({ contactEmail: "tampered@evil.example" }));
 
       expect(holdRes.status).toBe(201);
+      expect(holdRes.body.data.hold.contactEmail).toBe(personalUserA.email);
       const holdId = holdRes.body.data.hold.id as string;
       const quotedFareCents = holdRes.body.data.hold.quotedFareCents as number;
 
@@ -69,6 +70,7 @@ describe("BE-004 Atomic Prepaid Checkout, Auth, Idempotency & Concurrency", () =
         paymentStatus: "paid",
         fareCents: quotedFareCents,
         currency: "USD",
+        contactEmail: personalUserA.email,
       });
       expect(data.payment).toMatchObject({
         status: "succeeded",
@@ -78,6 +80,7 @@ describe("BE-004 Atomic Prepaid Checkout, Auth, Idempotency & Concurrency", () =
       });
       expect(data.receipt.receiptReference).toMatch(/^RCP-\d{6}-\d{4}$/);
       expect(data.receipt.amountCents).toBe(quotedFareCents);
+      expect(data.receipt.snapshot.contactEmail).toBe(personalUserA.email);
 
       const holdInDb = await prisma.bookingHold.findUnique({
         where: { id: holdId },

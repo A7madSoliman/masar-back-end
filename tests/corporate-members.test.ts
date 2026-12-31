@@ -320,6 +320,21 @@ describe("BE-006 Corporate Members Governance, Invites & Concurrency", () => {
       status: "active",
     });
 
+    // Unsupported person-name characters are rejected before any invite row or email dispatch
+    const invalidNameInvite = await request(testApp)
+      .post("/api/v1/corporate/members/invite")
+      .set("Cookie", adminA.cookie)
+      .send({
+        email: `invalid-name${TEST_DOMAIN}`,
+        role: "employee",
+        fullName: "Nadia <script>alert(1)</script>",
+      });
+    expect(invalidNameInvite.status).toBe(400);
+    expect(invalidNameInvite.body.data.code).toBe("VALIDATION_ERROR");
+    expect(invalidNameInvite.body.data.fields.fullName).toContain(
+      "Full name can contain only letters, spaces, hyphens, and apostrophes",
+    );
+
     // Invite existing verified user to BOTH Org A and Org B: stays pending, zero email enumeration, raw token never in HTTP response
     const inviteOrgA = await request(testApp)
       .post("/api/v1/corporate/members/invite")

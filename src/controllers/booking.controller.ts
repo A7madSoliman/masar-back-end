@@ -24,6 +24,9 @@ export interface BookingControllerOptions {
   bookingCheckoutService: BookingCheckoutService;
 }
 
+const BOOKING_FLEET_CAPACITY_CACHE_CONTROL =
+  "public, max-age=0, s-maxage=30, stale-while-revalidate=60";
+
 function buildBookingActor(
   req: Request,
   bodyGuestHoldToken?: string,
@@ -32,6 +35,7 @@ function buildBookingActor(
   const bodyToken = bodyGuestHoldToken?.trim();
   return {
     userId: req.user?.id ?? null,
+    email: req.user?.email ?? null,
     fullName: req.user?.fullName ?? null,
     guestHoldToken:
       headerToken && headerToken.length > 0
@@ -93,6 +97,15 @@ export function createBookingController(options: BookingControllerOptions) {
     res.status(200).json(jsendSuccess(result));
   };
 
+  const getFleetCapacity: RequestHandler = async (
+    _req: Request,
+    res: Response,
+  ) => {
+    const result = await bookingQuoteService.getFleetCapacity();
+    res.setHeader("Cache-Control", BOOKING_FLEET_CAPACITY_CACHE_CONTROL);
+    res.status(200).json(jsendSuccess(result));
+  };
+
   const createHold: RequestHandler = async (req: Request, res: Response) => {
     const body = getValidatedBody<CreateBookingHoldBody>(req);
     const actor = buildBookingActor(req);
@@ -133,6 +146,7 @@ export function createBookingController(options: BookingControllerOptions) {
   return {
     search,
     revalidate,
+    getFleetCapacity,
     createHold,
     getHold,
     releaseHold,

@@ -1,4 +1,9 @@
 import { z } from "zod";
+import {
+  isValidPersonName,
+  normalizePersonName,
+  PERSON_NAME_CHARACTER_MESSAGE,
+} from "../utils/person-name.js";
 
 export const normalizedEmailSchema = z
   .string()
@@ -7,11 +12,18 @@ export const normalizedEmailSchema = z
   .max(254, "Email address is too long")
   .pipe(z.email("Please enter a valid email address"));
 
-export const fullNameSchema = z
+const normalizedPersonNameSchema = z
   .string()
   .trim()
-  .min(3, "Full name must be at least 3 characters")
-  .max(80, "Full name must be at most 80 characters");
+  .transform(normalizePersonName);
+
+export const fullNameSchema = normalizedPersonNameSchema.pipe(
+  z
+    .string()
+    .min(3, "Full name must be at least 3 characters")
+    .max(80, "Full name must be at most 80 characters")
+    .refine(isValidPersonName, PERSON_NAME_CHARACTER_MESSAGE),
+);
 
 export const phoneSchema = z
   .string()
