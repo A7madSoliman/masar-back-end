@@ -2,6 +2,7 @@ import { prisma } from "../config/prisma.js";
 import type { TripPaymentStatus } from "../generated/prisma/enums.js";
 import type { CorporateContext } from "../types/express.js";
 import { AppError } from "../utils/app-error.js";
+import { hasSearchableToken } from "../utils/search.js";
 import type { ListCorporateStatementsQuery } from "../validators/corporate.validator.js";
 import type { PaginationMetaDto } from "../utils/pagination.js";
 import {
@@ -186,6 +187,16 @@ export function createCorporateStatementsService(
 
     const latestStatement = allStatements[0] ?? null;
     const availablePeriods = allStatements.map((statement) => statement.month);
+
+    if (query.search && !hasSearchableToken(query.search)) {
+      return {
+        organization,
+        latestStatement,
+        availablePeriods,
+        statements: [],
+        pagination: buildPaginationMeta(query.page, query.limit, 0),
+      };
+    }
 
     const searchLower = query.search?.toLowerCase();
     const filtered = allStatements.filter((statement) => {

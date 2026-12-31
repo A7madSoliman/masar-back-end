@@ -12,6 +12,7 @@ import {
   buildPaginationMeta,
   type PaginationMetaDto,
 } from "../../utils/pagination.js";
+import { hasSearchableToken } from "../../utils/search.js";
 import {
   UUID_REGEX,
   type ListAccountBookingsQuery,
@@ -256,6 +257,13 @@ export function createAccountBookingsReceiptsActions() {
     bookings: PersonalBookingDto[];
     pagination: PaginationMetaDto;
   }> {
+    if (query.search && !hasSearchableToken(query.search)) {
+      return {
+        bookings: [],
+        pagination: buildPaginationMeta(query.page, query.limit, 0),
+      };
+    }
+
     const where: Prisma.TripWhereInput = {
       userId,
       scope: "personal",
@@ -336,6 +344,13 @@ export function createAccountBookingsReceiptsActions() {
     receipts: IndividualReceiptListItemDto[];
     pagination: PaginationMetaDto;
   }> {
+    if (query.search && !hasSearchableToken(query.search)) {
+      return {
+        receipts: [],
+        pagination: buildPaginationMeta(query.page, query.limit, 0),
+      };
+    }
+
     const tripFilter: Prisma.TripWhereInput = {
       userId,
       scope: "personal",
