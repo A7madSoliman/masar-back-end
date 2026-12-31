@@ -694,6 +694,17 @@ describe("BE-005 Personal Account, Bookings & Individual Receipts", () => {
         "Email address cannot be changed",
       ]);
 
+      const nullEmailRes = await request(testApp)
+        .patch("/api/v1/account/profile")
+        .set("Cookie", user.cookie)
+        .send({ email: null });
+
+      expect(nullEmailRes.status).toBe(400);
+      expect(nullEmailRes.body.data.code).toBe("VALIDATION_ERROR");
+      expect(nullEmailRes.body.data.fields.email).toEqual([
+        "Email address cannot be changed",
+      ]);
+
       const persisted = await prisma.user.findUniqueOrThrow({
         where: { id: user.id },
       });

@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { updateProfileBodySchema } from "../src/validators/account.validator.js";
 import {
+  isValidPersonName,
+  sanitizeThirdPartyPersonName,
+} from "../src/utils/person-name.js";
+import {
   fullNameSchema,
   phoneSchema,
   signupBodySchema,
@@ -210,9 +214,14 @@ describe("Frontend validator parity (PR #44)", () => {
     const validNames = [
       "Ali Hassan",
       "علي حسن",
+      "محمد عبد الرحمن",
+      "عَلِي حَسَن",
       "Élodie Lefèvre",
+      "Tarek El-Masry",
+      "Salma El-Sayed",
       "Jean-Marc Dubois",
       "O’Connor",
+      "D'Artagnan",
       "Nour El-Din",
     ];
     const invalidNames = [
@@ -222,10 +231,21 @@ describe("Frontend validator parity (PR #44)", () => {
       "Ali😀",
       "Ali\tHassan",
       "Ali\nHassan",
+      "Ali\u00A0Hassan",
+      "Ali  Hassan",
+      "Иван Петров",
+      "王小明",
+      "Γιώργος Νικολάου",
       "'Ali",
       "Ali'",
+      "-Ali",
+      "Ali-",
+      "’Ali",
+      "Ali’",
       "Ali--Hassan",
+      "Ali''Hassan",
       "Ali- Hassan",
+      "Ali - Hassan",
     ];
 
     for (const fullName of validNames) {
@@ -301,6 +321,30 @@ describe("Frontend validator parity (PR #44)", () => {
         fullName: "Jean-Marc Dubois",
       }).success,
     ).toBe(true);
+  });
+
+  it("sanitizes third-party person names deterministically", () => {
+    expect(sanitizeThirdPartyPersonName("  E\u0301lodie   Lefèvre  ")).toBe(
+      "Élodie Lefèvre",
+    );
+    expect(sanitizeThirdPartyPersonName("Ali123 Hassan 😀")).toBe("Ali Hassan");
+    expect(sanitizeThirdPartyPersonName("-Ali--Hassan-")).toBe("Ali-Hassan");
+    expect(sanitizeThirdPartyPersonName("O’Connor")).toBe("O’Connor");
+
+    const truncated = sanitizeThirdPartyPersonName(`${"A".repeat(79)}-Hassan`);
+    expect(truncated).toHaveLength(79);
+    expect(truncated).toBe("A".repeat(79));
+    expect(isValidPersonName(truncated)).toBe(true);
+
+    expect(
+      sanitizeThirdPartyPersonName("!!!", "ahmed.hassan@example.com"),
+    ).toBe("ahmedhassan");
+    expect(sanitizeThirdPartyPersonName("", "a1@example.com")).toBe(
+      "MASAR User",
+    );
+    expect(sanitizeThirdPartyPersonName("Иван", "12@example.com")).toBe(
+      "MASAR User",
+    );
   });
 
   it("rejects immutable profile email and other unknown profile fields", () => {

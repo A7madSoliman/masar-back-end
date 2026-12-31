@@ -135,6 +135,33 @@ describe("BE-004 Booking Holds, Privacy, Caps & Rate Limiting", () => {
       expect(count).toBe(0);
     });
 
+    it("rejects luggage-only over-capacity holds with 422 CAPACITY_EXCEEDED", async () => {
+      const res = await request(testApp)
+        .post("/api/v1/booking/holds")
+        .set("Cookie", personalUserA.cookie)
+        .send(
+          buildHoldPayload({
+            passengers: 2,
+            luggage: 3,
+            vehicleClassId: "executive-sedan",
+            vehicleModelId: "mercedes-e-class",
+          }),
+        );
+
+      expect(res.status).toBe(422);
+      expect(res.body.status).toBe("fail");
+      expect(res.body.data.code).toBe("CAPACITY_EXCEEDED");
+      expect(res.body.data.fields.luggage).toEqual([
+        "Selected vehicle class allows at most 2 bags",
+      ]);
+      expect(res.body.data.fields.passengers).toBeUndefined();
+
+      const count = await prisma.bookingHold.count({
+        where: { userId: personalUserA.id },
+      });
+      expect(count).toBe(0);
+    });
+
     it("reduces availability while held, rejects overlapping holds, restores availability on release, and blocks unauthorized access/release", async () => {
       const holdRes = await request(testApp)
         .post("/api/v1/booking/holds")

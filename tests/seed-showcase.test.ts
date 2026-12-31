@@ -7,6 +7,7 @@ import {
   resetPublicShowcase,
   resolveShowcaseSeedConfig,
   seedShowcase,
+  type ShowcaseSeedConfig,
 } from "../prisma/seed-showcase.js";
 import {
   PRIVATE_SYNTHETIC_EMPLOYEES,
@@ -230,6 +231,42 @@ describe("Production-safe portfolio showcase seed & public reset (BE-009)", () =
       );
       expect(config.mode).toBe("reset-public");
       expect(config.owner).toBeUndefined();
+    });
+
+    it("validates OWNER_ADMIN_FULL_NAME during config resolution and accepts hyphenated/accented names", () => {
+      const baseEnv = {
+        NODE_ENV: "test",
+        DATABASE_URL: TEST_DB_URL,
+        ALLOW_PRODUCTION_SHOWCASE_SEED: "true",
+        SHOWCASE_DEMO_PASSWORD: DEMO_PASS_1,
+        OWNER_ADMIN_EMAIL: ownerEmail,
+      };
+
+      for (const invalidName of [
+        "AB",
+        "A".repeat(81),
+        "Owner123",
+        "<script>alert(1)</script>",
+        "Иван Петров",
+        "Owner  Name",
+        "Owner-",
+        "Owner--Name",
+      ]) {
+        expect(
+          () =>
+            resolveShowcaseSeedConfig({
+              ...baseEnv,
+              OWNER_ADMIN_FULL_NAME: invalidName,
+            }),
+          invalidName,
+        ).toThrow(/OWNER_ADMIN_FULL_NAME/);
+      }
+
+      const hyphenated = resolveShowcaseSeedConfig({
+        ...baseEnv,
+        OWNER_ADMIN_FULL_NAME: "  E\u0301lodie Lefèvre-Martin  ",
+      });
+      expect(hyphenated.owner?.fullName).toBe("Élodie Lefèvre-Martin");
     });
   });
 
@@ -719,7 +756,7 @@ describe("Production-safe portfolio showcase seed & public reset (BE-009)", () =
         SHOWCASE_DEMO_PASSWORD: DEMO_PASS_1,
         OWNER_ADMIN_EMAIL: freshOwnerEmail,
         OWNER_ADMIN_PASSWORD: OWNER_INITIAL_PASS,
-        OWNER_ADMIN_FULL_NAME: "Fresh Owner",
+        OWNER_ADMIN_FULL_NAME: "E\u0301lodie Lefèvre-Martin",
       });
 
       const result = await seedShowcase(prisma, config, { now: FIXED_NOW });
@@ -730,13 +767,48 @@ describe("Production-safe portfolio showcase seed & public reset (BE-009)", () =
         where: { email: freshOwnerEmail },
       });
       expect(createdOwner.emailVerifiedAt).toBeNull();
-      expect(createdOwner.fullName).toBe("Fresh Owner");
+      expect(createdOwner.fullName).toBe("Élodie Lefèvre-Martin");
       expect(
         await bcrypt.compare(
           OWNER_INITIAL_PASS,
           createdOwner.passwordHash ?? "",
         ),
       ).toBe(true);
+    });
+
+    it("rejects invalid OWNER_ADMIN_FULL_NAME before any database writes", async () => {
+      await cleanupTestEntities(allSyntheticEmails, allOrgIds);
+      const invalidConfig: ShowcaseSeedConfig = {
+        mode: "seed",
+        nodeEnv: "test",
+        databaseUrl: TEST_DB_URL,
+        demoPassword: DEMO_PASS_1,
+        owner: {
+          email: ownerEmail,
+          password: OWNER_INITIAL_PASS,
+          fullName: "Owner123",
+          orgName: "Invalid Owner Name Org",
+          resetPassword: false,
+        },
+      };
+
+      await expect(
+        seedShowcase(prisma, invalidConfig, { now: FIXED_NOW }),
+      ).rejects.toThrow(/OWNER_ADMIN_FULL_NAME/);
+
+      expect(
+        await prisma.organization.findUnique({
+          where: { id: SHOWCASE_PUBLIC_IDS.org },
+        }),
+      ).toBeNull();
+      expect(
+        await prisma.organization.findUnique({
+          where: { id: SHOWCASE_PRIVATE_IDS.org },
+        }),
+      ).toBeNull();
+      expect(
+        await prisma.user.findUnique({ where: { email: PUBLIC_DEMO_EMAIL } }),
+      ).toBeNull();
     });
 
     it("preflight-fails before touching public or private orgs when owner lacks passwordHash and OWNER_ADMIN_PASSWORD is missing", async () => {
