@@ -514,6 +514,53 @@ describe("Protected portfolio demo account runtime guards (PROTECTED_DEMO_EMAILS
       ).toBe(200);
     });
 
+    it("blocks personal booking cancellation for the protected demo account without mutating the trip", async () => {
+      const reference = `MSR-20991231-${String(crypto.randomInt(1000, 10000))}`;
+      const trip = await prisma.trip.create({
+        data: {
+          reference,
+          scope: "personal",
+          userId: demoUserId,
+          service: "pointToPoint",
+          timing: "scheduled",
+          status: "booked",
+          paymentStatus: "paid",
+          pickupLocation: "Cairo Airport",
+          dropoffLocation: "Zamalek",
+          scheduledAt: new Date("2099-01-02T10:00:00.000Z"),
+          bookedAt: new Date("2026-08-01T10:00:00.000Z"),
+          vehicleClassSlug: "executive-sedan",
+          vehicleClassNameSnapshot: "Executive Sedan",
+          pricingKind: "customQuote",
+          fareCents: 15000,
+          currency: "USD",
+          contactName: "Demo Admin",
+          contactEmail: demoEmail,
+          contactPhone: "+201001112201",
+          passengerName: "Demo Admin",
+          isAirportPickup: false,
+        },
+        select: { id: true },
+      });
+
+      const agent = request.agent(app);
+      await agent
+        .post("/api/v1/auth/login")
+        .send({ email: demoEmail, password: demoPassword });
+
+      const cancelRes = await agent.post(
+        `/api/v1/account/bookings/${reference}/cancel`,
+      );
+      expect(cancelRes.status).toBe(403);
+      expect(cancelRes.body.data.code).toBe("DEMO_ACCOUNT_RESTRICTED");
+
+      const persisted = await prisma.trip.findUniqueOrThrow({
+        where: { id: trip.id },
+        select: { status: true, paymentStatus: true },
+      });
+      expect(persisted).toEqual({ status: "booked", paymentStatus: "paid" });
+    });
+
     it("blocks non-protected org admins from inviting or resending invites targeting protected demo emails", async () => {
       inviteSpy.mockClear();
       const regularAgent = request.agent(app);

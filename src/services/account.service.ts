@@ -1,5 +1,6 @@
 import { env } from "../config/env.js";
 import type { Env } from "../config/env.js";
+import { createAccountBookingCancellationActions } from "./account/account-booking-cancellation.service.js";
 import { createAccountBookingsReceiptsActions } from "./account/account-bookings-receipts.service.js";
 import { createAccountProfileActions } from "./account/account-profile.service.js";
 
@@ -45,6 +46,7 @@ export function createAccountService(options: AccountServiceOptions = {}) {
       protectedDemoEmails,
     }),
     ...createAccountBookingsReceiptsActions(),
+    ...createAccountBookingCancellationActions({ protectedDemoEmails }),
   };
 }
 

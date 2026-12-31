@@ -42,6 +42,8 @@ describe("Frontend validator parity (PR #44)", () => {
     expect(phoneSchema.safeParse("not-a-phone").success).toBe(false);
     expect(phoneSchema.safeParse("+20100123").success).toBe(true);
     expect(phoneSchema.safeParse("+20 100 555 1234").success).toBe(true);
+    expect(phoneSchema.safeParse("01000000000").success).toBe(true);
+    expect(phoneSchema.parse("01000000000")).toBe("01000000000");
 
     const baseHold = {
       service: "pointToPoint",

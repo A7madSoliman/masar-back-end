@@ -93,12 +93,14 @@ export const changePasswordBodySchema = z
     }
   });
 
-export const listAccountBookingsQuerySchema = z.object({
-  ...paginationQueryShape,
-  status: z.enum(ACCOUNT_BOOKING_STATUS_FILTERS).default("all"),
-  search: optionalSearchSchema,
-  sort: z.enum(ACCOUNT_BOOKING_SORTS).default("bookedAt_desc"),
-});
+export const listAccountBookingsQuerySchema = z
+  .object({
+    ...paginationQueryShape,
+    status: z.enum(ACCOUNT_BOOKING_STATUS_FILTERS).default("all"),
+    search: optionalSearchSchema,
+    sort: z.enum(ACCOUNT_BOOKING_SORTS).default("bookedAt_desc"),
+  })
+  .strict();
 
 export const accountBookingParamsSchema = z.object({
   reference: z
@@ -110,10 +112,12 @@ export const accountBookingParamsSchema = z.object({
     ),
 });
 
-export const listAccountReceiptsQuerySchema = z.object({
-  ...paginationQueryShape,
-  search: optionalSearchSchema,
-});
+export const listAccountReceiptsQuerySchema = z
+  .object({
+    ...paginationQueryShape,
+    search: optionalSearchSchema,
+  })
+  .strict();
 
 export const accountReceiptParamsSchema = z.object({
   id: z

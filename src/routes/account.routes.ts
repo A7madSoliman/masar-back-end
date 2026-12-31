@@ -71,6 +71,12 @@ export function createAccountRouter(
     validateRequest({ params: accountBookingParamsSchema }),
     controller.getBookingDetail,
   );
+  router.post(
+    "/bookings/:reference/cancel",
+    requireAuth,
+    validateRequest({ params: accountBookingParamsSchema }),
+    controller.cancelBooking,
+  );
   router.get(
     "/receipts",
     requireAuth,

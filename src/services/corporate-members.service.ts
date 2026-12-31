@@ -8,6 +8,7 @@ import {
   createDemoAccountRestrictedError,
   isProtectedDemoEmail,
 } from "../utils/demo-account.js";
+import { hasSearchableToken } from "../utils/search.js";
 import type { ListCorporateMembersQuery } from "../validators/corporate.validator.js";
 import type { PaginationMetaDto } from "../utils/pagination.js";
 import { buildPaginationMeta } from "./corporate-trip-mapper.js";
@@ -251,6 +252,15 @@ export function createCorporateMembersService(
         code: "CORPORATE_ADMIN_REQUIRED",
         message: "Corporate administrator access is required",
       });
+    }
+
+    if (query.search && !hasSearchableToken(query.search)) {
+      const summary = await computeMemberSummary(prisma, ctx.organizationId);
+      return {
+        summary,
+        members: [],
+        pagination: buildPaginationMeta(query.page, query.limit, 0),
+      };
     }
 
     const where: Prisma.OrganizationMemberWhereInput = {

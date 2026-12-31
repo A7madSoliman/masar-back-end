@@ -3,6 +3,7 @@ import type { Prisma } from "../generated/prisma/client.js";
 import type { CorporateRole } from "../generated/prisma/enums.js";
 import type { CorporateContext } from "../types/express.js";
 import { AppError } from "../utils/app-error.js";
+import { hasSearchableToken } from "../utils/search.js";
 import { UUID_REGEX } from "../validators/account.validator.js";
 import type {
   CorporateOverviewQuery,
@@ -183,24 +184,6 @@ export function createCorporateTripsService(
       where.status = query.status;
     }
 
-    if (query.search) {
-      const search = query.search;
-      where.OR = [
-        { reference: { contains: search, mode: "insensitive" } },
-        { passengerName: { contains: search, mode: "insensitive" } },
-        { requesterNameSnapshot: { contains: search, mode: "insensitive" } },
-        { pickupLocation: { contains: search, mode: "insensitive" } },
-        { dropoffLocation: { contains: search, mode: "insensitive" } },
-        {
-          receipt: {
-            is: {
-              receiptReference: { contains: search, mode: "insensitive" },
-            },
-          },
-        },
-      ];
-    }
-
     const skip = (query.page - 1) * query.limit;
 
     const monthsPromise =
@@ -220,6 +203,33 @@ export function createCorporateTripsService(
               AND "requester_member_id" = ${ctx.memberId}::uuid
             ORDER BY "month" DESC
           `;
+
+    if (query.search && !hasSearchableToken(query.search)) {
+      const monthRows = await monthsPromise;
+      return {
+        trips: [],
+        availableMonths: monthRows.map((row) => row.month),
+        pagination: buildPaginationMeta(query.page, query.limit, 0),
+      };
+    }
+
+    if (query.search) {
+      const search = query.search;
+      where.OR = [
+        { reference: { contains: search, mode: "insensitive" } },
+        { passengerName: { contains: search, mode: "insensitive" } },
+        { requesterNameSnapshot: { contains: search, mode: "insensitive" } },
+        { pickupLocation: { contains: search, mode: "insensitive" } },
+        { dropoffLocation: { contains: search, mode: "insensitive" } },
+        {
+          receipt: {
+            is: {
+              receiptReference: { contains: search, mode: "insensitive" },
+            },
+          },
+        },
+      ];
+    }
 
     const [total, rows, monthRows] = await Promise.all([
       prisma.trip.count({ where }),

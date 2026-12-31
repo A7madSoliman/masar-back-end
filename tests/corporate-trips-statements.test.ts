@@ -627,6 +627,76 @@ describe("BE-006 Corporate Overview, Trips & Derived Statements", () => {
     expect(filteredStatements.body.data.statements[0].id).toBe("STM-2026-11");
     expect(filteredStatements.body.data.latestStatement.id).toBe("STM-2026-12");
 
+    // Symbols-only searches short-circuit to zero rows for trips and statements
+    for (const search of ["-", "---", "!!!", "%", "_", ".", "@"]) {
+      const symbolsTripsRes = await request(testApp)
+        .get("/api/v1/corporate/trips")
+        .query({ search })
+        .set("Cookie", adminA.cookie);
+      expect(symbolsTripsRes.status, `trips search=${search}`).toBe(200);
+      expect(symbolsTripsRes.body.data.trips).toEqual([]);
+      expect(symbolsTripsRes.body.data.pagination).toEqual({
+        page: 1,
+        limit: 20,
+        total: 0,
+        totalPages: 0,
+      });
+      expect(symbolsTripsRes.body.data.availableMonths).toEqual([
+        "2026-12",
+        "2026-11",
+      ]);
+
+      const symbolsStatementsRes = await request(testApp)
+        .get("/api/v1/corporate/statements")
+        .query({ search })
+        .set("Cookie", adminA.cookie);
+      expect(symbolsStatementsRes.status, `statements search=${search}`).toBe(
+        200,
+      );
+      expect(symbolsStatementsRes.body.data.statements).toEqual([]);
+      expect(symbolsStatementsRes.body.data.pagination).toEqual({
+        page: 1,
+        limit: 20,
+        total: 0,
+        totalPages: 0,
+      });
+      expect(symbolsStatementsRes.body.data.latestStatement.id).toBe(
+        "STM-2026-12",
+      );
+    }
+
+    const scriptTripsRes = await request(testApp)
+      .get("/api/v1/corporate/trips")
+      .query({ search: "<script>" })
+      .set("Cookie", adminA.cookie);
+    expect(scriptTripsRes.status).toBe(200);
+    expect(scriptTripsRes.body.data.trips).toEqual([]);
+    expect(scriptTripsRes.body.data.pagination.total).toBe(0);
+
+    const scriptStatementsRes = await request(testApp)
+      .get("/api/v1/corporate/statements")
+      .query({ search: "<script>" })
+      .set("Cookie", adminA.cookie);
+    expect(scriptStatementsRes.status).toBe(200);
+    expect(scriptStatementsRes.body.data.statements).toEqual([]);
+    expect(scriptStatementsRes.body.data.pagination.total).toBe(0);
+
+    const whitespaceTripsRes = await request(testApp)
+      .get("/api/v1/corporate/trips")
+      .query({ search: "   " })
+      .set("Cookie", adminA.cookie);
+    expect(whitespaceTripsRes.status).toBe(200);
+    expect(whitespaceTripsRes.body.data.trips).toHaveLength(4);
+    expect(whitespaceTripsRes.body.data.pagination.total).toBe(4);
+
+    const whitespaceStatementsRes = await request(testApp)
+      .get("/api/v1/corporate/statements")
+      .query({ search: "   " })
+      .set("Cookie", adminA.cookie);
+    expect(whitespaceStatementsRes.status).toBe(200);
+    expect(whitespaceStatementsRes.body.data.statements).toHaveLength(2);
+    expect(whitespaceStatementsRes.body.data.pagination.total).toBe(2);
+
     // Statement detail reconciles constituent trips & isolates Org B
     const detailRes = await request(testApp)
       .get("/api/v1/corporate/statements/STM-2026-12")

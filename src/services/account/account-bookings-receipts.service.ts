@@ -12,6 +12,7 @@ import {
   buildPaginationMeta,
   type PaginationMetaDto,
 } from "../../utils/pagination.js";
+import { hasSearchableToken } from "../../utils/search.js";
 import {
   UUID_REGEX,
   type ListAccountBookingsQuery,
@@ -118,7 +119,7 @@ type PersonalBookingRecord = Prisma.TripGetPayload<{
   select: typeof PERSONAL_BOOKING_SELECT;
 }>;
 
-const PERSONAL_BOOKING_DETAIL_SELECT = {
+export const PERSONAL_BOOKING_DETAIL_SELECT = {
   ...PERSONAL_BOOKING_SELECT,
   receipt: {
     select: INDIVIDUAL_RECEIPT_SELECT,
@@ -130,6 +131,10 @@ const PERSONAL_BOOKING_DETAIL_SELECT = {
     select: SAFE_PAYMENT_SELECT,
   },
 } satisfies Prisma.TripSelect;
+
+type PersonalBookingDetailRecord = Prisma.TripGetPayload<{
+  select: typeof PERSONAL_BOOKING_DETAIL_SELECT;
+}>;
 
 function mapPersonalBookingDto(
   record: PersonalBookingRecord,
@@ -170,6 +175,25 @@ function mapPersonalBookingDto(
           issuedAt: record.receipt.issuedAt.toISOString(),
         }
       : null,
+  };
+}
+
+export function mapPersonalBookingDetailDto(
+  record: PersonalBookingDetailRecord,
+): PersonalBookingDetailDto {
+  const receipt = record.receipt
+    ? mapIndividualReceiptDto(record.receipt)
+    : null;
+  const fallbackPayment = record.payments[0] ?? null;
+  const payment =
+    receipt?.payment ??
+    (fallbackPayment
+      ? mapPaymentDto(fallbackPayment, record.paymentStatus, null)
+      : null);
+
+  return {
+    ...mapPersonalBookingDto(record),
+    payment,
   };
 }
 
@@ -233,6 +257,13 @@ export function createAccountBookingsReceiptsActions() {
     bookings: PersonalBookingDto[];
     pagination: PaginationMetaDto;
   }> {
+    if (query.search && !hasSearchableToken(query.search)) {
+      return {
+        bookings: [],
+        pagination: buildPaginationMeta(query.page, query.limit, 0),
+      };
+    }
+
     const where: Prisma.TripWhereInput = {
       userId,
       scope: "personal",
@@ -300,20 +331,9 @@ export function createAccountBookingsReceiptsActions() {
       });
     }
 
-    const receipt = row.receipt ? mapIndividualReceiptDto(row.receipt) : null;
-    const fallbackPayment = row.payments[0] ?? null;
-    const payment =
-      receipt?.payment ??
-      (fallbackPayment
-        ? mapPaymentDto(fallbackPayment, row.paymentStatus, null)
-        : null);
-
     return {
-      booking: {
-        ...mapPersonalBookingDto(row),
-        payment,
-      },
-      receipt,
+      booking: mapPersonalBookingDetailDto(row),
+      receipt: row.receipt ? mapIndividualReceiptDto(row.receipt) : null,
     };
   }
 
@@ -324,6 +344,13 @@ export function createAccountBookingsReceiptsActions() {
     receipts: IndividualReceiptListItemDto[];
     pagination: PaginationMetaDto;
   }> {
+    if (query.search && !hasSearchableToken(query.search)) {
+      return {
+        receipts: [],
+        pagination: buildPaginationMeta(query.page, query.limit, 0),
+      };
+    }
+
     const tripFilter: Prisma.TripWhereInput = {
       userId,
       scope: "personal",

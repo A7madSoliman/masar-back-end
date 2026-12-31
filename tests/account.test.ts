@@ -528,6 +528,10 @@ describe("BE-005 Personal Account, Bookings & Individual Receipts", () => {
           method: "get",
           path: "/api/v1/account/bookings/MSR-20280501-0001",
         },
+        {
+          method: "post",
+          path: "/api/v1/account/bookings/MSR-20280501-0001/cancel",
+        },
         { method: "get", path: "/api/v1/account/receipts" },
         { method: "get", path: "/api/v1/account/receipts/RCP-202805-0001" },
         { method: "get", path: "/api/v1/account/profile" },
@@ -772,6 +776,34 @@ describe("BE-005 Personal Account, Bookings & Individual Receipts", () => {
       expect(badValuesRes.body.data.code).toBe("VALIDATION_ERROR");
       expect(badValuesRes.body.data.fields.fullName).toBeDefined();
       expect(badValuesRes.body.data.fields.phone).toBeDefined();
+    });
+
+    it("accepts and persists leading-zero phone numbers verbatim", async () => {
+      const user = await createTestUser({
+        emailLocal: "leading-zero-phone",
+        fullName: "Leading Zero User",
+        phone: "+201001234567",
+      });
+
+      const patchRes = await request(testApp)
+        .patch("/api/v1/account/profile")
+        .set("Cookie", user.cookie)
+        .send({ phone: "01000000000" });
+
+      expect(patchRes.status).toBe(200);
+      expect(patchRes.body.data.profile.phone).toBe("01000000000");
+
+      const persisted = await prisma.user.findUniqueOrThrow({
+        where: { id: user.id },
+        select: { phone: true },
+      });
+      expect(persisted.phone).toBe("01000000000");
+
+      const getRes = await request(testApp)
+        .get("/api/v1/account/profile")
+        .set("Cookie", user.cookie);
+      expect(getRes.status).toBe(200);
+      expect(getRes.body.data.profile.phone).toBe("01000000000");
     });
 
     it("supports clearing phone to null explicitly", async () => {
@@ -1402,6 +1434,288 @@ describe("BE-005 Personal Account, Bookings & Individual Receipts", () => {
           (b: { reference: string }) => b.reference,
         ),
       ).toEqual(["MSR-20280515-0001", "MSR-20280515-0002"]);
+    });
+  });
+
+  describe("Symbols-only search and strict query enforcement", () => {
+    it("returns zero rows for symbols-only searches while whitespace-only search stays unfiltered", async () => {
+      const { userA } = await seedAccountFixtures();
+      const symbolsOnlyQueries = ["-", "---", "!!!", "%", "_", ".", "@"];
+
+      for (const search of symbolsOnlyQueries) {
+        const bookingsRes = await request(testApp)
+          .get("/api/v1/account/bookings")
+          .query({ search })
+          .set("Cookie", userA.cookie);
+        expect(bookingsRes.status, `bookings search=${search}`).toBe(200);
+        expect(bookingsRes.body.data.bookings).toEqual([]);
+        expect(bookingsRes.body.data.pagination).toEqual({
+          page: 1,
+          limit: 10,
+          total: 0,
+          totalPages: 0,
+        });
+
+        const receiptsRes = await request(testApp)
+          .get("/api/v1/account/receipts")
+          .query({ search })
+          .set("Cookie", userA.cookie);
+        expect(receiptsRes.status, `receipts search=${search}`).toBe(200);
+        expect(receiptsRes.body.data.receipts).toEqual([]);
+        expect(receiptsRes.body.data.pagination).toEqual({
+          page: 1,
+          limit: 10,
+          total: 0,
+          totalPages: 0,
+        });
+      }
+
+      const scriptBookingsRes = await request(testApp)
+        .get("/api/v1/account/bookings")
+        .query({ search: "<script>" })
+        .set("Cookie", userA.cookie);
+      expect(scriptBookingsRes.status).toBe(200);
+      expect(scriptBookingsRes.body.data.bookings).toEqual([]);
+      expect(scriptBookingsRes.body.data.pagination.total).toBe(0);
+
+      const scriptReceiptsRes = await request(testApp)
+        .get("/api/v1/account/receipts")
+        .query({ search: "<script>" })
+        .set("Cookie", userA.cookie);
+      expect(scriptReceiptsRes.status).toBe(200);
+      expect(scriptReceiptsRes.body.data.receipts).toEqual([]);
+      expect(scriptReceiptsRes.body.data.pagination.total).toBe(0);
+
+      const whitespaceBookingsRes = await request(testApp)
+        .get("/api/v1/account/bookings")
+        .query({ search: "   " })
+        .set("Cookie", userA.cookie);
+      expect(whitespaceBookingsRes.status).toBe(200);
+      expect(whitespaceBookingsRes.body.data.bookings).toHaveLength(5);
+      expect(whitespaceBookingsRes.body.data.pagination.total).toBe(5);
+
+      const whitespaceReceiptsRes = await request(testApp)
+        .get("/api/v1/account/receipts")
+        .query({ search: "   " })
+        .set("Cookie", userA.cookie);
+      expect(whitespaceReceiptsRes.status).toBe(200);
+      expect(whitespaceReceiptsRes.body.data.receipts).toHaveLength(5);
+      expect(whitespaceReceiptsRes.body.data.pagination.total).toBe(5);
+    });
+
+    it("rejects unknown query parameters on account list endpoints with 400 VALIDATION_ERROR", async () => {
+      const { userA } = await seedAccountFixtures();
+
+      const bookingsRes = await request(testApp)
+        .get(
+          "/api/v1/account/bookings?organizationId=00000000-0000-4000-8000-000000000000",
+        )
+        .set("Cookie", userA.cookie);
+      expect(bookingsRes.status).toBe(400);
+      expect(bookingsRes.body.data.code).toBe("VALIDATION_ERROR");
+
+      const receiptsRes = await request(testApp)
+        .get(
+          "/api/v1/account/receipts?userId=00000000-0000-4000-8000-000000000000",
+        )
+        .set("Cookie", userA.cookie);
+      expect(receiptsRes.status).toBe(400);
+      expect(receiptsRes.body.data.code).toBe("VALIDATION_ERROR");
+    });
+  });
+
+  describe("Personal booking cancellation", () => {
+    it("cancels a future booked personal trip, preserves paymentStatus paid, and updates list/detail/KPIs", async () => {
+      const { userA, aBookedLater } = await seedAccountFixtures();
+
+      const cancelRes = await request(testApp)
+        .post(`/api/v1/account/bookings/${aBookedLater.trip.reference}/cancel`)
+        .set("Cookie", userA.cookie);
+
+      expect(cancelRes.status).toBe(200);
+      expect(cancelRes.body.status).toBe("success");
+      expect(cancelRes.body.data.booking).toMatchObject({
+        id: aBookedLater.trip.id,
+        reference: aBookedLater.trip.reference,
+        status: "cancelled",
+        paymentStatus: "paid",
+      });
+      expect(cancelRes.body.data.booking.payment).not.toBeNull();
+
+      const persisted = await prisma.trip.findUniqueOrThrow({
+        where: { id: aBookedLater.trip.id },
+        select: { status: true, paymentStatus: true },
+      });
+      expect(persisted).toEqual({
+        status: "cancelled",
+        paymentStatus: "paid",
+      });
+
+      const detailRes = await request(testApp)
+        .get(`/api/v1/account/bookings/${aBookedLater.trip.id}`)
+        .set("Cookie", userA.cookie);
+      expect(detailRes.status).toBe(200);
+      expect(detailRes.body.data.booking.status).toBe("cancelled");
+      expect(detailRes.body.data.booking.paymentStatus).toBe("paid");
+
+      const listRes = await request(testApp)
+        .get("/api/v1/account/bookings?status=cancelled")
+        .set("Cookie", userA.cookie);
+      expect(listRes.status).toBe(200);
+      expect(listRes.body.data.pagination.total).toBe(2);
+      expect(
+        listRes.body.data.bookings.map(
+          (booking: { reference: string }) => booking.reference,
+        ),
+      ).toContain(aBookedLater.trip.reference);
+
+      const overviewRes = await request(testApp)
+        .get("/api/v1/account/overview")
+        .set("Cookie", userA.cookie);
+      expect(overviewRes.status).toBe(200);
+      expect(overviewRes.body.data.summary).toEqual({
+        totalBookings: 5,
+        upcomingBookings: 2,
+        completedBookings: 1,
+        cancelledBookings: 2,
+      });
+    });
+
+    it("returns 409 TRIP_ALREADY_CANCELLED on repeat cancellation", async () => {
+      const { userA, aBookedLater } = await seedAccountFixtures();
+      const path = `/api/v1/account/bookings/${aBookedLater.trip.reference}/cancel`;
+
+      const firstRes = await request(testApp)
+        .post(path)
+        .set("Cookie", userA.cookie);
+      expect(firstRes.status).toBe(200);
+
+      const secondRes = await request(testApp)
+        .post(path)
+        .set("Cookie", userA.cookie);
+      expect(secondRes.status).toBe(409);
+      expect(secondRes.body.data.code).toBe("TRIP_ALREADY_CANCELLED");
+    });
+
+    it("returns 409 TRIP_NOT_CANCELLABLE for inProgress and completed trips", async () => {
+      const { userA, aInProgress, aCompleted } = await seedAccountFixtures();
+
+      for (const trip of [aInProgress.trip, aCompleted.trip]) {
+        const res = await request(testApp)
+          .post(`/api/v1/account/bookings/${trip.reference}/cancel`)
+          .set("Cookie", userA.cookie);
+        expect(res.status).toBe(409);
+        expect(res.body.data.code).toBe("TRIP_NOT_CANCELLABLE");
+
+        const persisted = await prisma.trip.findUniqueOrThrow({
+          where: { id: trip.id },
+          select: { status: true, paymentStatus: true },
+        });
+        expect(persisted).toEqual({
+          status: trip.status,
+          paymentStatus: "paid",
+        });
+      }
+    });
+
+    it("returns 409 CANCELLATION_WINDOW_CLOSED for a booked trip whose scheduledAt is in the past", async () => {
+      const { userA } = await seedAccountFixtures();
+      const pastTrip = await seedPaidTrip({
+        reference: "MSR-20280509-0001",
+        receiptReference: "RCP-202805-0901",
+        idempotencyKey: `${TEST_IDEMPOTENCY_PREFIX}past-cancel`,
+        scope: "personal",
+        userId: userA.id,
+        status: "booked",
+        pickupLocation: "Zamalek",
+        dropoffLocation: "New Cairo",
+        scheduledAt: "2020-01-01T10:00:00.000Z",
+        bookedAt: "2019-12-30T08:00:00.000Z",
+        fareCents: 11000,
+        passengerName: userA.fullName,
+        contactName: userA.fullName,
+        contactEmail: userA.email,
+        contactPhone: "+201005551111",
+      });
+
+      const res = await request(testApp)
+        .post(`/api/v1/account/bookings/${pastTrip.trip.reference}/cancel`)
+        .set("Cookie", userA.cookie);
+      expect(res.status).toBe(409);
+      expect(res.body.data.code).toBe("CANCELLATION_WINDOW_CLOSED");
+
+      const persisted = await prisma.trip.findUniqueOrThrow({
+        where: { id: pastTrip.trip.id },
+        select: { status: true, paymentStatus: true },
+      });
+      expect(persisted).toEqual({ status: "booked", paymentStatus: "paid" });
+    });
+
+    it("returns 404 BOOKING_NOT_FOUND for other-user and corporate trips without mutating them", async () => {
+      const { userA, aCorporate, bPersonal } = await seedAccountFixtures();
+
+      const otherUserRes = await request(testApp)
+        .post(`/api/v1/account/bookings/${bPersonal.trip.reference}/cancel`)
+        .set("Cookie", userA.cookie);
+      expect(otherUserRes.status).toBe(404);
+      expect(otherUserRes.body.data.code).toBe("BOOKING_NOT_FOUND");
+      expect(JSON.stringify(otherUserRes.body)).not.toContain("Garden City");
+
+      const corporateRes = await request(testApp)
+        .post(`/api/v1/account/bookings/${aCorporate.trip.reference}/cancel`)
+        .set("Cookie", userA.cookie);
+      expect(corporateRes.status).toBe(404);
+      expect(corporateRes.body.data.code).toBe("BOOKING_NOT_FOUND");
+
+      const missingRes = await request(testApp)
+        .post("/api/v1/account/bookings/MSR-20991231-9999/cancel")
+        .set("Cookie", userA.cookie);
+      expect(missingRes.status).toBe(404);
+      expect(missingRes.body.data.code).toBe("BOOKING_NOT_FOUND");
+
+      const [otherPersisted, corporatePersisted] = await Promise.all([
+        prisma.trip.findUniqueOrThrow({
+          where: { id: bPersonal.trip.id },
+          select: { status: true, paymentStatus: true },
+        }),
+        prisma.trip.findUniqueOrThrow({
+          where: { id: aCorporate.trip.id },
+          select: { status: true, paymentStatus: true },
+        }),
+      ]);
+      expect(otherPersisted).toEqual({
+        status: "booked",
+        paymentStatus: "paid",
+      });
+      expect(corporatePersisted).toEqual({
+        status: "booked",
+        paymentStatus: "paid",
+      });
+    });
+
+    it("serializes concurrent double-cancel into one 200 and one 409 TRIP_ALREADY_CANCELLED", async () => {
+      const { userA, aBookedLater } = await seedAccountFixtures();
+      const path = `/api/v1/account/bookings/${aBookedLater.trip.reference}/cancel`;
+
+      const responses = await Promise.all([
+        request(testApp).post(path).set("Cookie", userA.cookie),
+        request(testApp).post(path).set("Cookie", userA.cookie),
+      ]);
+
+      const statuses = responses.map((res) => res.status).sort((a, b) => a - b);
+      expect(statuses).toEqual([200, 409]);
+
+      const winner = responses.find((res) => res.status === 200);
+      const loser = responses.find((res) => res.status === 409);
+      expect(winner?.body.data.booking.status).toBe("cancelled");
+      expect(winner?.body.data.booking.paymentStatus).toBe("paid");
+      expect(loser?.body.data.code).toBe("TRIP_ALREADY_CANCELLED");
+
+      const persisted = await prisma.trip.findUniqueOrThrow({
+        where: { id: aBookedLater.trip.id },
+        select: { status: true, paymentStatus: true },
+      });
+      expect(persisted).toEqual({ status: "cancelled", paymentStatus: "paid" });
     });
   });
 
