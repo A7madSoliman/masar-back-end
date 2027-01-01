@@ -74,7 +74,7 @@ export interface SearchVehicleClassDto {
   nameFr: string;
   maxPassengers: number;
   maxLuggage: number;
-  eligibleForCapacity: true;
+  eligibleForCapacity: boolean;
   available: boolean;
   availableUnits: number;
   fareCents: number;
@@ -155,15 +155,19 @@ export function createBookingQuoteService(
         ? await resolveActivePackageForPricing(prisma, input.packageId)
         : null;
 
-    const eligibleClasses = await prisma.vehicleClass.findMany({
+    const activeClasses = await prisma.vehicleClass.findMany({
       where: {
         isActive: true,
-        maxPassengers: { gte: input.passengers },
-        maxLuggage: { gte: input.luggage },
       },
       orderBy: [{ sortOrder: "asc" }, { slug: "asc" }],
       select: VEHICLE_CLASS_CATALOG_SELECT,
     });
+
+    const eligibleClasses = activeClasses.filter(
+      (vehicleClass) =>
+        vehicleClass.maxPassengers >= input.passengers &&
+        vehicleClass.maxLuggage >= input.luggage,
+    );
 
     const availabilityByClassId = await evaluateFleetAvailability(
       prisma,
@@ -172,9 +176,14 @@ export function createBookingQuoteService(
       now,
     );
 
-    const classes: SearchVehicleClassDto[] = eligibleClasses.map(
+    const classes: SearchVehicleClassDto[] = activeClasses.map(
       (vehicleClass) => {
-        const classAvailability = availabilityByClassId.get(vehicleClass.id)!;
+        const eligibleForCapacity =
+          vehicleClass.maxPassengers >= input.passengers &&
+          vehicleClass.maxLuggage >= input.luggage;
+        const classAvailability = eligibleForCapacity
+          ? availabilityByClassId.get(vehicleClass.id)
+          : undefined;
         const classFare = calculateVehicleFare({
           service: input.service,
           timing: input.timing,
@@ -208,9 +217,10 @@ export function createBookingQuoteService(
                     priceDeltaCents: model.priceDeltaCents,
                     fareCents: modelFare.fareCents,
                     fareBreakdown: modelFare.breakdown,
-                    available:
-                      classAvailability.modelAvailability.get(model.id) ??
-                      false,
+                    available: eligibleForCapacity
+                      ? (classAvailability?.modelAvailability.get(model.id) ??
+                        false)
+                      : false,
                   };
                 })
             : [];
@@ -223,9 +233,13 @@ export function createBookingQuoteService(
           nameFr: vehicleClass.nameFr,
           maxPassengers: vehicleClass.maxPassengers,
           maxLuggage: vehicleClass.maxLuggage,
-          eligibleForCapacity: true,
-          available: classAvailability.classAvailable,
-          availableUnits: classAvailability.availableUnits,
+          eligibleForCapacity,
+          available: eligibleForCapacity
+            ? (classAvailability?.classAvailable ?? false)
+            : false,
+          availableUnits: eligibleForCapacity
+            ? (classAvailability?.availableUnits ?? 0)
+            : 0,
           fareCents: classFare.fareCents,
           fareBreakdown: classFare.breakdown,
           currency: classFare.currency,
@@ -249,14 +263,16 @@ export function createBookingQuoteService(
       mobilityPackage?.currency.trim().toUpperCase() ??
       DEFAULT_CURRENCY;
 
-    const hasAnyAvailable = classes.some((item) => item.available);
+    const hasAnyEligible = classes.some((item) => item.eligibleForCapacity);
+    const hasAnyAvailable = classes.some(
+      (item) => item.eligibleForCapacity && item.available,
+    );
     const resultStatus = hasAnyAvailable ? "ready" : "empty";
-    const emptyReason =
-      classes.length === 0
-        ? "capacity"
-        : hasAnyAvailable
-          ? null
-          : "availability";
+    const emptyReason = !hasAnyEligible
+      ? "capacity"
+      : hasAnyAvailable
+        ? null
+        : "availability";
 
     return {
       resultStatus,

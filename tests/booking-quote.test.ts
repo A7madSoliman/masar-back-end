@@ -597,7 +597,7 @@ describe("BE-003 Fleet Catalog, Availability & Quote Engine", () => {
       }
     });
 
-    it("filters out under-capacity classes and returns empty capacity reason when none fit", async () => {
+    it("returns all active classes with accurate eligibleForCapacity flags, luggage-only overflow, and capacity emptyReason", async () => {
       const suvOnlyRes = await request(testApp)
         .post("/api/v1/booking/search")
         .send({
@@ -612,8 +612,80 @@ describe("BE-003 Fleet Catalog, Availability & Quote Engine", () => {
 
       expect(suvOnlyRes.status).toBe(200);
       expect(suvOnlyRes.body.data.resultStatus).toBe("ready");
-      expect(suvOnlyRes.body.data.classes).toHaveLength(1);
-      expect(suvOnlyRes.body.data.classes[0].slug).toBe("executive-suv");
+      expect(suvOnlyRes.body.data.emptyReason).toBeNull();
+      expect(suvOnlyRes.body.data.classes).toHaveLength(3);
+      expect(
+        suvOnlyRes.body.data.classes.map((item: { slug: string }) => item.slug),
+      ).toEqual(["executive-sedan", "luxury-sedan", "executive-suv"]);
+      expect(suvOnlyRes.body.data.classes[0]).toMatchObject({
+        slug: "executive-sedan",
+        maxPassengers: 3,
+        maxLuggage: 2,
+        eligibleForCapacity: false,
+        available: false,
+        availableUnits: 0,
+      });
+      expect(
+        suvOnlyRes.body.data.classes[0].models.every(
+          (model: { available: boolean }) => !model.available,
+        ),
+      ).toBe(true);
+      expect(suvOnlyRes.body.data.classes[1]).toMatchObject({
+        slug: "luxury-sedan",
+        maxPassengers: 3,
+        maxLuggage: 3,
+        eligibleForCapacity: false,
+        available: false,
+        availableUnits: 0,
+      });
+      expect(
+        suvOnlyRes.body.data.classes[1].models.every(
+          (model: { available: boolean }) => !model.available,
+        ),
+      ).toBe(true);
+      expect(suvOnlyRes.body.data.classes[2]).toMatchObject({
+        slug: "executive-suv",
+        maxPassengers: 6,
+        maxLuggage: 5,
+        eligibleForCapacity: true,
+        available: true,
+        availableUnits: 2,
+      });
+
+      const luggageOverflowRes = await request(testApp)
+        .post("/api/v1/booking/search")
+        .send({
+          service: "pointToPoint",
+          timing: "scheduled",
+          pickupLocation: "Cairo Airport",
+          dropoffLocation: "Heliopolis",
+          scheduledAt: SCHEDULED_AT,
+          passengers: 2,
+          luggage: 4,
+        });
+
+      expect(luggageOverflowRes.status).toBe(200);
+      expect(luggageOverflowRes.body.data.resultStatus).toBe("ready");
+      expect(luggageOverflowRes.body.data.emptyReason).toBeNull();
+      expect(luggageOverflowRes.body.data.classes).toHaveLength(3);
+      expect(luggageOverflowRes.body.data.classes[0]).toMatchObject({
+        slug: "executive-sedan",
+        eligibleForCapacity: false,
+        available: false,
+        availableUnits: 0,
+      });
+      expect(luggageOverflowRes.body.data.classes[1]).toMatchObject({
+        slug: "luxury-sedan",
+        eligibleForCapacity: false,
+        available: false,
+        availableUnits: 0,
+      });
+      expect(luggageOverflowRes.body.data.classes[2]).toMatchObject({
+        slug: "executive-suv",
+        eligibleForCapacity: true,
+        available: true,
+        availableUnits: 2,
+      });
 
       const noneRes = await request(testApp)
         .post("/api/v1/booking/search")
@@ -630,7 +702,17 @@ describe("BE-003 Fleet Catalog, Availability & Quote Engine", () => {
       expect(noneRes.status).toBe(200);
       expect(noneRes.body.data.resultStatus).toBe("empty");
       expect(noneRes.body.data.emptyReason).toBe("capacity");
-      expect(noneRes.body.data.classes).toEqual([]);
+      expect(noneRes.body.data.classes).toHaveLength(3);
+      for (const item of noneRes.body.data.classes) {
+        expect(item.eligibleForCapacity).toBe(false);
+        expect(item.available).toBe(false);
+        expect(item.availableUnits).toBe(0);
+        expect(
+          item.models.every(
+            (model: { available: boolean }) => !model.available,
+          ),
+        ).toBe(true);
+      }
     });
 
     it("excludes inactive vehicle classes and unavailable catalog models from search results", async () => {
@@ -773,8 +855,14 @@ describe("BE-003 Fleet Catalog, Availability & Quote Engine", () => {
 
       expect(baselineRes.status).toBe(200);
       expect(baselineRes.body.data.resultStatus).toBe("ready");
-      expect(baselineRes.body.data.classes[0].available).toBe(true);
-      expect(baselineRes.body.data.classes[0].availableUnits).toBe(2);
+      const baselineSuv = baselineRes.body.data.classes.find(
+        (item: { slug: string }) => item.slug === "executive-suv",
+      );
+      expect(baselineSuv).toMatchObject({
+        eligibleForCapacity: true,
+        available: true,
+        availableUnits: 2,
+      });
 
       // Now add 1 active non-expired overlapping hold on V-Class
       await createTestHold({
@@ -799,12 +887,18 @@ describe("BE-003 Fleet Catalog, Availability & Quote Engine", () => {
 
       expect(partialRes.status).toBe(200);
       expect(partialRes.body.data.resultStatus).toBe("ready");
-      expect(partialRes.body.data.classes[0].available).toBe(true);
-      expect(partialRes.body.data.classes[0].availableUnits).toBe(1);
-      const vClassModel = partialRes.body.data.classes[0].models.find(
+      const partialSuv = partialRes.body.data.classes.find(
+        (item: { slug: string }) => item.slug === "executive-suv",
+      );
+      expect(partialSuv).toMatchObject({
+        eligibleForCapacity: true,
+        available: true,
+        availableUnits: 1,
+      });
+      const vClassModel = partialSuv.models.find(
         (m: { slug: string }) => m.slug === "mercedes-v-class",
       );
-      const escaladeModel = partialRes.body.data.classes[0].models.find(
+      const escaladeModel = partialSuv.models.find(
         (m: { slug: string }) => m.slug === "cadillac-escalade",
       );
       expect(vClassModel.available).toBe(false);
@@ -837,8 +931,23 @@ describe("BE-003 Fleet Catalog, Availability & Quote Engine", () => {
       expect(exhaustedRes.status).toBe(200);
       expect(exhaustedRes.body.data.resultStatus).toBe("empty");
       expect(exhaustedRes.body.data.emptyReason).toBe("availability");
-      expect(exhaustedRes.body.data.classes[0].available).toBe(false);
-      expect(exhaustedRes.body.data.classes[0].availableUnits).toBe(0);
+      expect(exhaustedRes.body.data.classes).toHaveLength(3);
+      const exhaustedSedan = exhaustedRes.body.data.classes.find(
+        (item: { slug: string }) => item.slug === "executive-sedan",
+      );
+      const exhaustedSuv = exhaustedRes.body.data.classes.find(
+        (item: { slug: string }) => item.slug === "executive-suv",
+      );
+      expect(exhaustedSedan).toMatchObject({
+        eligibleForCapacity: false,
+        available: false,
+        availableUnits: 0,
+      });
+      expect(exhaustedSuv).toMatchObject({
+        eligibleForCapacity: true,
+        available: false,
+        availableUnits: 0,
+      });
     });
 
     it("releases fleet availability after cancelling a booked personal trip via the account endpoint", async () => {
@@ -1359,10 +1468,16 @@ describe("BE-003 Fleet Catalog, Availability & Quote Engine", () => {
         });
 
       expect(afterOneRes.status).toBe(200);
-      expect(afterOneRes.body.data.classes[0].available).toBe(true);
-      expect(afterOneRes.body.data.classes[0].availableUnits).toBe(1);
+      const afterOneSuv = afterOneRes.body.data.classes.find(
+        (item: { slug: string }) => item.slug === "executive-suv",
+      );
+      expect(afterOneSuv).toMatchObject({
+        eligibleForCapacity: true,
+        available: true,
+        availableUnits: 1,
+      });
       expect(
-        afterOneRes.body.data.classes[0].models.every(
+        afterOneSuv.models.every(
           (model: { available: boolean }) => model.available,
         ),
       ).toBe(true);
@@ -1391,10 +1506,16 @@ describe("BE-003 Fleet Catalog, Availability & Quote Engine", () => {
       expect(afterTwoRes.status).toBe(200);
       expect(afterTwoRes.body.data.resultStatus).toBe("empty");
       expect(afterTwoRes.body.data.emptyReason).toBe("availability");
-      expect(afterTwoRes.body.data.classes[0].available).toBe(false);
-      expect(afterTwoRes.body.data.classes[0].availableUnits).toBe(0);
+      const afterTwoSuv = afterTwoRes.body.data.classes.find(
+        (item: { slug: string }) => item.slug === "executive-suv",
+      );
+      expect(afterTwoSuv).toMatchObject({
+        eligibleForCapacity: true,
+        available: false,
+        availableUnits: 0,
+      });
       expect(
-        afterTwoRes.body.data.classes[0].models.every(
+        afterTwoSuv.models.every(
           (model: { available: boolean }) => !model.available,
         ),
       ).toBe(true);
@@ -1551,7 +1672,10 @@ describe("BE-003 Fleet Catalog, Availability & Quote Engine", () => {
           luggage: 4,
         });
       expect(boundaryRes.status).toBe(200);
-      expect(boundaryRes.body.data.classes[0].availableUnits).toBe(2);
+      const boundarySuv = boundaryRes.body.data.classes.find(
+        (item: { slug: string }) => item.slug === "executive-suv",
+      );
+      expect(boundarySuv.availableUnits).toBe(2);
 
       // 72h trip starting at T - 71h ends at T + 1h -> overlaps [T, T + 2h) and blocks V-Class.
       await createTestTrip({
@@ -1579,8 +1703,11 @@ describe("BE-003 Fleet Catalog, Availability & Quote Engine", () => {
           luggage: 4,
         });
       expect(overlappingRes.status).toBe(200);
-      expect(overlappingRes.body.data.classes[0].availableUnits).toBe(1);
-      const vClass = overlappingRes.body.data.classes[0].models.find(
+      const overlappingSuv = overlappingRes.body.data.classes.find(
+        (item: { slug: string }) => item.slug === "executive-suv",
+      );
+      expect(overlappingSuv.availableUnits).toBe(1);
+      const vClass = overlappingSuv.models.find(
         (m: { id: string }) => m.id === vClassId,
       );
       expect(vClass.available).toBe(false);
